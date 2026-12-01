@@ -1,0 +1,42 @@
+# Closest local rehearsal of http://wardenfam.com/ogs-stats/
+#   docker compose -f docker-compose.test.yml up --build
+# Then open http://localhost:8080/ogs-stats/
+# Optional check: ./deploy/test-ogs-stats-proxy.sh
+services:
+  ogs-tournament-stats:
+    build: .
+    image: ogs-tournament-stats:local
+    container_name: ogs-tournament-stats
+    expose:
+      - "8787"
+    volumes:
+      - ./data:/data
+    environment:
+      PORT: "8787"
+      DATA_DIR: /data
+      CACHE_CAP_GB: "10"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8787/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+        ]
+      interval: 10s
+      timeout: 5s
+      start_period: 10s
+      retries: 6
+
+  proxy:
+    image: httpd:2.4
+    container_name: ogs-tournament-stats-proxy
+    ports:
+      - "8080:80"
+    volumes:
+      - ./deploy/ogs-stats.apache.test.conf:/usr/local/apache2/conf/extra/ogs-stats.conf:ro
+      - ./deploy/httpd-test-entrypoint.sh:/usr/local/bin/httpd-test-entrypoint.sh:ro
+    entrypoint: ["/bin/sh", "/usr/local/bin/httpd-test-entrypoint.sh"]
+    depends_on:
+      ogs-tournament-stats:
+        condition: service_healthy

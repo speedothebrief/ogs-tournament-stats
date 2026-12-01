@@ -1,0 +1,28 @@
+# Local run without a GitHub image and without the /ogs-stats/ prefix.
+#   docker compose -f docker-compose.local.yml up --build
+# Then open http://127.0.0.1:8787/
+services:
+  ogs-tournament-stats:
+    build: .
+    image: ogs-tournament-stats:local
+    container_name: ogs-tournament-stats-local
+    ports:
+      - "8787:8787"
+    volumes:
+      - ./data:/data
+    environment:
+      PORT: "8787"
+      DATA_DIR: /data
+      CACHE_CAP_GB: "10"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8787/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3

@@ -100,16 +100,44 @@ The `data` volume is left alone, so the cache is kept.
 
 The default ceiling is 10 GB. In `docker-compose.yml`, set `CACHE_CAP_GB` and recreate the project. `CACHE_CAP_BYTES` wins if both are set.
 
-## Local development
+## Test locally
 
-You do not need Docker. With Node 20 or later:
+Three paths, before you touch the NAS. `./build.sh` still assembles `ogs-tournament-stats.html` from `src/` for local use; that file is not committed. The container image runs the same build during `docker build`.
+
+### 1. Plain Node
+
+No Docker. Node 20 or later:
 
 ```
 ./build.sh
 DATA_DIR=./data PORT=8787 CACHE_CAP_GB=10 node server/server.js
 ```
 
-Then open `http://127.0.0.1:8787/`. `./build.sh` still assembles `ogs-tournament-stats.html` from `src/` for local use; that file is not committed. The container image runs the same build during `docker build`.
+Open `http://127.0.0.1:8787/`.
+
+### 2. Docker, no path prefix
+
+```
+docker compose -f docker-compose.local.yml up --build
+```
+
+Open `http://127.0.0.1:8787/`. The NAS compose file has no `build:` step (it pulls the published image), so this local file is the one that builds from `src/`.
+
+### 3. Docker, same path as the NAS
+
+This is the closest rehearsal of `http://wardenfam.com/ogs-stats/`. It starts the app and an Apache 2.4 container with the same redirect, ProxyPass, and streaming settings as `deploy/ogs-stats.apache.conf` (the backend host is the sibling container, not `127.0.0.1`, which would only work when Apache and the app share a host).
+
+```
+docker compose -f docker-compose.test.yml up --build
+```
+
+Open `http://localhost:8080/ogs-stats/`. Then either click through a tournament and watch live progress, or run:
+
+```
+./deploy/test-ogs-stats-proxy.sh
+```
+
+That script checks that `/ogs-stats` redirects to `/ogs-stats/`, that `/ogs-stats/api/health` is healthy, and that the live-progress event stream starts.
 
 ## What the cache will and will not do
 
