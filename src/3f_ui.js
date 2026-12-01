@@ -1,0 +1,104 @@
+  /* ---------- game modal with board ---------- */
+  function boardSVG(g, size = 320) {
+    const { W, H, b, last } = OGS.boardPosition(g);
+    const pad = 14, cell = (size - 2 * pad) / (Math.max(W, H) - 1);
+    const X = i => pad + i * cell;
+    let s = `<svg viewBox="0 0 ${size} ${size}" width="100%" style="max-width:${size}px;background:#dcb35c;border-radius:6px" role="img" aria-label="Board position">`;
+    for (let i = 0; i < W; i++) s += `<line x1="${X(i)}" y1="${X(0)}" x2="${X(i)}" y2="${X(H - 1)}" stroke="#5a4a2a" stroke-width="0.7"/>`;
+    for (let j = 0; j < H; j++) s += `<line x1="${X(0)}" y1="${X(j)}" x2="${X(W - 1)}" y2="${X(j)}" stroke="#5a4a2a" stroke-width="0.7"/>`;
+    const stars = W === 19 && H === 19 ? [3, 9, 15] : W === 13 && H === 13 ? [3, 6, 9] : W === 9 && H === 9 ? [2, 4, 6] : [];
+    for (const x of stars) for (const y of stars) s += `<circle cx="${X(x)}" cy="${X(y)}" r="${Math.max(1.5, cell * 0.1)}" fill="#5a4a2a"/>`;
+    for (let i = 0; i < b.length; i++) if (b[i]) s += `<circle cx="${X(i % W)}" cy="${X((i / W) | 0)}" r="${cell * 0.47}" fill="${b[i] === 1 ? '#111' : '#f4f4f4'}" stroke="#333" stroke-width="0.5"/>`;
+    if (last != null && b[last]) s += `<circle cx="${X(last % W)}" cy="${X((last / W) | 0)}" r="${cell * 0.2}" fill="none" stroke="${b[last] === 1 ? '#fff' : '#000'}" stroke-width="1.5"/>`;
+    return s + '</svg>';
+  }
+  async function openGame(gid) {
+    const M = S.M; if (!M) return;
+    const bg = $('modalBg'), md = $('modal');
+    const tok = ++S.modalTok;
+    bg.style.display = 'flex';
+    md.innerHTML = `<div class="muted">Loading game #${Number(gid)}…</div>`;
+    try {
+      let g = M.games.get(gid);
+      if (!g) { g = await OGS.getGame(gid, { priority: -1 }); M.games.set(g.id, g); }
+      if (tok !== S.modalTok) return;
+      const w = OGS.gameWinner(g);
+      const ho = M.prediction && M.prediction.games.find(x => x.id === gid);
+      const cs = ho ? ho.h.cs : (!g.ended && g.clock ? OGS.gameClockState(g, M.fulls, M.t, Date.now()) : null);
+      const mt = g.moves.map(m => m[2]).filter(t => t > 0);
+      md.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px"><h2 style="margin:0">Game #${Number(g.id)} · Round ${esc(g.round)}</h2><button class="secondary" data-act="close">Close</button></div>
+        <div class="modal-grid"><div>${boardSVG(g)}<div class="muted small" style="margin-top:4px">${g.ended ? 'Final position' : 'Current position'} after ${g.moves.length} moves, replayed from the move list.</div></div>
+        <div class="kv">
+          <div>Black</div><div>${flag(playerCountry(g.black.id))} ${plink(g.black.id, g.black.username)} ${esc(rankLabel(g.black.rank))}${w === 'black' ? ' 🏆' : ''}</div>
+          <div>White</div><div>${flag(playerCountry(g.white.id))} ${plink(g.white.id, g.white.username)} ${esc(rankLabel(g.white.rank))}${w === 'white' ? ' 🏆' : ''}</div>
+          <div>Result</div><div>${g.ended ? (g.annulled ? 'Annulled' : esc(`${w === 'tie' ? 'Tie' : (w === 'black' ? 'Black' : 'White') + ' won'}${g.outcome ? ' by ' + g.outcome : ''}`)) : 'In progress'}</div>
+          <div>Started</div><div>${esc(fmtDate(g.started))}</div>
+          <div>${g.ended ? 'Ended' : 'Running for'}</div><div>${g.ended ? `${esc(fmtDate(g.ended))} (${esc(fmtDur(g.ended - g.started))})` : esc(fmtDur(Date.now() - g.started))}</div>
+          <div>Moves</div><div>${g.moves.length}${mt.length ? ` · median ${esc(fmtDur(OGS.median(mt)))} per move, slowest ${esc(fmtDur(Math.max(...mt)))}` : ''}</div>
+          ${cs ? `<div>To move</div><div>${esc(cs.cpColor || '?')} · idle ${esc(fmtDur(cs.idle))} · clock ≈ ${esc(fmtDur(cs.clockLeft))}</div><div>If they stop playing</div><div>times out around ${esc(fmtDate(cs.stall))}</div>` : ''}
+          ${ho ? `<div>Likely end</div><div>${esc(fmtDate(ho.p50))} (${esc(fmtDate(ho.p10))} – ${esc(fmtDate(ho.p90))})</div><div>Chance it's the last game of the round</div><div>${(ho.pLast * 100).toFixed(1)}%</div>` : ''}
+        </div></div>
+        <div style="margin-top:12px"><a href="https://online-go.com/game/${Number(g.id)}" target="_blank" rel="noopener">Open on OGS ↗</a></div>`;
+    } catch (e) { if (tok === S.modalTok) md.innerHTML = `<div class="error">Couldn't load the game: ${esc(e.message)}</div><button class="secondary" data-act="close">Close</button>`; }
+  }
+
+  /* ---------- method & sources ---------- */
+  function renderMethod() {
+    $('sec-method').innerHTML = `<h2>About this page</h2><div class="small">
+      <p>This page helps you see how a tournament is going and when the next round is likely to start. It uses publicly available data from Online-Go.com and is not affiliated with OGS.</p>
+      <p><b>When a round starts.</b> The next round begins when the last game of the current round finishes, usually within seconds.</p>
+      <p><b>Vacation.</b> Players who are not site supporters can bank up to 30 days of vacation and earn back 1 day for every 8 days they are not on vacation. Site supporters can bank up to 60 days and earn back 1 day per 5 days. Vacation pauses the clocks in a player's correspondence games. Auto-vacation, which is on by default, turns vacation on shortly before a game would time out if the player still has vacation left. Players can switch that off in Settings. A tournament can also turn vacation off. Sources: <a href="https://forums.online-go.com/t/query-about-my-vacation-time/2024" target="_blank" rel="noopener">OGS forum on vacation</a>, <a href="https://forums.online-go.com/t/auto-vacation/59656" target="_blank" rel="noopener">auto-vacation announcement</a>.</p>
+      <p><b>Weekends.</b> Games that pause on weekends stop the clock from Saturday 00:00 to Sunday 24:00 UTC (<a href="https://forums.online-go.com/t/time-zone-settings/26027/10" target="_blank" rel="noopener">forum</a>).</p>
+      <p><b>Loading.</b> A tournament is only fetched when you ask for it — this page does not re-crawl on a timer. OGS limits how quickly we can request data, so a large tournament can take a few minutes the first time. After the first view is ready, every remaining game is cached in the background (finished games are kept; live data is refreshed on the next visit). If this page is served with its cache service, that crawl continues on the server even if you leave, and the next visitor gets the cached games immediately. Otherwise finished games are kept in this browser (about a 10 GB ceiling, less in some browsers such as Safari). Sometimes the round list on OGS is a little behind; if a game has already ended, this page counts it as finished.</p></div>`;
+  }
+
+  /* ---------- events ---------- */
+  document.addEventListener('error', ev => {
+    const t = ev.target;
+    if (t && t.tagName === 'IMG' && t.classList.contains('flag') && t.dataset.fb !== '1') {
+      t.dataset.fb = '1';
+      t.removeAttribute('srcset');
+      t.src = FLAG_PLACEHOLDER;
+    }
+  }, true);
+  document.addEventListener('click', e => {
+    if (e.target === $('modalBg')) { $('modalBg').style.display = 'none'; return; }
+    const gameEl = e.target.closest('[data-game]');
+    // Keep ordinary external links, but a game link inside a clickable game row or card opens the board dialog instead
+    if (e.target.closest('a[target="_blank"]') && !gameEl) return;
+    const a = e.target.closest('[data-act],[data-player],[data-game],[data-round]');
+    if (!a) return;
+    const act = a.getAttribute('data-act');
+    if (act === 'close') { $('modalBg').style.display = 'none'; return; }
+    if (act === 'holdall') { S.holdAll = !S.holdAll; renderPrediction(); return; }
+    if (act === 'morestand') { S.standLimit += 500; renderStandTable(); return; }
+    if (act === 'clearsearch') { e.preventDefault(); clearSearchBox(a.getAttribute('data-for')); return; }
+    if (a.hasAttribute('data-player')) { e.preventDefault(); $('modalBg').style.display = 'none'; selectPlayer(Number(a.getAttribute('data-player'))); return; }
+    if (a.hasAttribute('data-game')) { e.preventDefault(); openGame(Number(a.getAttribute('data-game'))); return; }
+    if (a.hasAttribute('data-round')) { S.roundSel = Number(a.getAttribute('data-round')); S.roundFilter = ''; renderRounds(); $('sec-rounds').scrollIntoView({ behavior: 'smooth', block: 'start' }); }
+  });
+  document.addEventListener('input', e => {
+    if (e.target.classList && e.target.classList.contains('search-box')) syncSearchClear(e.target);
+    if (e.target.id === 'standSearch') { S.standFilter = e.target.value; S.standLimit = 300; renderStandTable(); }
+    if (e.target.id === 'roundSearch') { S.roundFilter = e.target.value; const pos = e.target.selectionStart; renderRoundDetail(); const inp = $('roundSearch'); if (inp) { syncSearchClear(inp); inp.focus(); inp.setSelectionRange(pos, pos); } }
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      const t = e.target;
+      if (t && t.classList && t.classList.contains('search-box') && t.value) {
+        e.preventDefault();
+        clearSearchBox(t.id);
+        return;
+      }
+      $('modalBg').style.display = 'none';
+    }
+  });
+  $('loadBtn').addEventListener('click', load);
+  $('cancelBtn').addEventListener('click', cancelLoad);
+  $('tInput').addEventListener('keydown', e => { if (e.key === 'Enter') load(); });
+  window.addEventListener('hashchange', () => { const id = parseId(location.hash.slice(1)); if (id && (!S.M || S.M.tid !== id)) { $('tInput').value = String(id); load(); } });
+  try { OGS.configureFromPage(); } catch (e) {}
+  renderMethod();
+  const fromHash = parseId(location.hash.slice(1));
+  if (fromHash) { $('tInput').value = String(fromHash); load(); }
+})();

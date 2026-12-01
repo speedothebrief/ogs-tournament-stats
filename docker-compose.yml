@@ -1,0 +1,44 @@
+# Replace YOUR_GITHUB_USERNAME with your GitHub username or organization, in lowercase.
+# Example: ghcr.io/janedoe/ogs-tournament-stats:latest
+services:
+  ogs-tournament-stats:
+    image: ghcr.io/YOUR_GITHUB_USERNAME/ogs-tournament-stats:latest
+    container_name: ogs-tournament-stats
+    restart: unless-stopped
+    ports:
+      # Bound to localhost so only this NAS (Apache) can reach it.
+      # To try the app directly on the LAN, change this to "8787:8787".
+      - "127.0.0.1:8787:8787"
+    volumes:
+      # Change the left-hand path if your NAS uses a different volume number.
+      - /volume1/docker/ogs-tournament-stats/data:/data
+    environment:
+      PORT: "8787"
+      DATA_DIR: /data
+      # Cache ceiling in gigabytes. CACHE_CAP_BYTES, if set, wins over this.
+      CACHE_CAP_GB: "10"
+    labels:
+      com.centurylinklabs.watchtower.enable: "true"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8787/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  # Optional: pull a new :latest image when one is published. Remove this
+  # service if you prefer to update by hand (see the README).
+  watchtower:
+    image: containrrr/watchtower
+    container_name: ogs-tournament-stats-watchtower
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    # Only containers with the Watchtower enable label above are updated.
+    command: --label-enable --cleanup --interval 300

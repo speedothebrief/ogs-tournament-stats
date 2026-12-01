@@ -1,0 +1,13 @@
+.git
+.github
+.gitignore
+data
+scratch
+deploy
+*.png
+*.zip
+*.md
+node_modules
+server/node_modules
+ogs-tournament-stats.html
+src/3_ui.js

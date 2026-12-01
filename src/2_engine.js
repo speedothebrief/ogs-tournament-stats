@@ -1,0 +1,1292 @@
+/* ===================== ENGINE (no DOM; also runs under node for testing) ===================== */
+const OGS = (function () {
+  'use strict';
+  const API = 'https://online-go.com/api/v1/';
+  const SEC = 1000, HOUR = 3600e3, DAY = 86400e3, YEAR = 365.25 * DAY;
+
+  /* ---------- small utils ---------- */
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"'`]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;', '`': '&#96;' }[c]));
+  }
+  const num = x => { const n = Number(x); return Number.isFinite(n) ? n : null; };
+  const intId = x => { const n = parseInt(x, 10); return Number.isFinite(n) && n > 0 ? n : null; };
+  function ratingToRank(r) { return Math.log(Math.min(6000, Math.max(100, r)) / 525) * 23.15; }
+  /* OGS rank label (same rules as online-go.com src/lib/rank_utils.ts rankString): whole kyu/dan, '?' if provisional */
+  function rankLabel(ranking, opts = {}) {
+    if (ranking == null || !Number.isFinite(ranking)) return '?';
+    if (opts.provisional) return '?';
+    if (opts.pro) return (ranking > 900 ? Math.max(1, Math.floor(ranking - 1036)) : Math.max(1, Math.floor(ranking - 36))) + 'p';
+    const r = Math.floor(ranking);
+    return r < 30 ? Math.ceil(30 - r) + 'k' : Math.floor(r - 29) + 'd';
+  }
+  function rankFromRatings(ratings) {
+    const o = ratings && ratings.overall;
+    if (!o || !Number.isFinite(o.rating)) return { rank: null, provisional: true };
+    return { rank: ratingToRank(o.rating), provisional: !(o.deviation < 160) };
+  }
+  function fmtDur(ms) {
+    if (ms == null || !Number.isFinite(ms)) return '—';
+    const neg = ms < 0; ms = Math.abs(ms);
+    let s;
+    if (ms < HOUR) s = Math.max(1, Math.round(ms / 60000)) + 'm';
+    else if (ms < 2 * DAY) s = (ms / HOUR).toFixed(ms < 10 * HOUR ? 1 : 0) + 'h';
+    else if (ms < 90 * DAY) s = (ms / DAY).toFixed(ms < 10 * DAY ? 1 : 0) + 'd';
+    else if (ms < 2 * YEAR) s = (ms / (YEAR / 12)).toFixed(1) + ' mo';
+    else s = (ms / YEAR).toFixed(1) + ' y';
+    return (neg ? '-' : '') + s;
+  }
+  function fmtDate(ms, prec = 'day') {
+    if (ms == null || !Number.isFinite(ms)) return '—';
+    const d = new Date(ms);
+    if (prec === 'month') return d.toLocaleDateString(undefined, { year: 'numeric', month: 'short' });
+    if (prec === 'time') return d.toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    return d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+  }
+  const fmtInt = n => (n == null ? '—' : Number(n).toLocaleString());
+  function quantile(sorted, q) {
+    if (!sorted.length) return null;
+    const pos = (sorted.length - 1) * q, lo = Math.floor(pos), hi = Math.ceil(pos);
+    return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+  }
+  const median = a => quantile([...a].sort((x, y) => x - y), 0.5);
+  function mulberry32(seed) {
+    return function () { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+  }
+  function upperBound(sorted, x) { let lo = 0, hi = sorted.length; while (lo < hi) { const m = (lo + hi) >> 1; if (sorted[m] <= x) lo = m + 1; else hi = m; } return lo; }
+  class Cancelled extends Error { constructor() { super('cancelled'); this.cancelled = true; } }
+
+  /* ---------- round-table result format (verified against OGS source: src/views/Tournament/Tournament.tsx groupify) ----------
+     'B+1' = black won, 'W+1' = white won, 'B+0.5,W+0.5' = tie, anything else ('-' etc.) = no result yet */
+  function parseResult(res) {
+    if (res === 'B+1') return 'B'; if (res === 'W+1') return 'W'; if (res === 'B+0.5,W+0.5') return 'T'; return null;
+  }
+
+  /* ---------- request layer: token bucket + limited concurrency + retries + cache ---------- */
+  /* Measured from this box (Nov 2026): ~60 requests burst, then HTTP 429 {"detail":"Request was throttled."} above ~2 req/s
+     sustained. 429 responses carry Access-Control-Allow-Origin:* so browsers can see them. */
+  const L = { capacity: 40, tokens: 40, rate: 1.6, baseRate: 1.6, last: Date.now(), concurrency: 5, active: 0, queue: [], pausedUntil: 0,
+    timer: null, done: 0, failed: 0, throttled: 0, seq: 0 };
+  const listeners = new Set();
+  function notify() { for (const f of listeners) try { f(stats()); } catch (e) {} }
+  function stats() { return { queued: L.queue.length, active: L.active, done: L.done, failed: L.failed, throttled: L.throttled, rate: L.rate, pausedUntil: L.pausedUntil, retryIn: Math.max(0, L.pausedUntil - Date.now()) }; }
+  function refill() { const t = Date.now(); L.tokens = Math.min(L.capacity, L.tokens + (t - L.last) / 1000 * L.rate); L.last = t; }
+  function schedulePump(ms) { if (L.timer) return; L.timer = setTimeout(() => { L.timer = null; pump(); }, Math.max(5, ms)); }
+  function pump() {
+    while (L.active < L.concurrency && L.queue.length) {
+      const now = Date.now();
+      if (now < L.pausedUntil) { schedulePump(L.pausedUntil - now); return; }
+      refill();
+      if (L.tokens < 1) { schedulePump((1 - L.tokens) / L.rate * 1000); return; }
+      let bi = 0;
+      for (let i = 1; i < L.queue.length; i++) { const a = L.queue[i], b = L.queue[bi]; if (a.priority < b.priority || (a.priority === b.priority && a.seq < b.seq)) bi = i; }
+      const item = L.queue.splice(bi, 1)[0];
+      L.tokens -= 1; L.active++;
+      run(item);
+    }
+  }
+  async function fetchWithTimeout(url, ms) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), ms);
+    try {
+      const res = await fetch(url, { signal: ctl.signal });
+      const body = res.ok ? await res.json() : null;
+      return { status: res.status, ok: res.ok, body };
+    } finally { clearTimeout(timer); }
+  }
+  async function run(item) {
+    try {
+      if (item.isCancelled()) { item.reject(new Cancelled()); return; }
+      let r;
+      try { r = await fetchWithTimeout(item.url, item.timeout); }
+      catch (e) {
+        item.tries++;
+        if (item.tries <= 2) { item.seq = ++L.seq; L.queue.push(item); return; }
+        L.failed++;
+        item.reject(new Error((e && e.name === 'AbortError' ? 'Timed out' : 'Network error') + ' loading ' + item.url));
+        return;
+      }
+      if (r.status === 429) {
+        L.throttled++; item.tries++;
+        L.rate = Math.max(0.6, L.rate * 0.8); L.tokens = 0;
+        L.pausedUntil = Date.now() + Math.min(30000, 3000 * Math.pow(1.6, item.tries));
+        notify();
+        if (item.tries <= 8) { L.queue.push(item); return; }
+        L.failed++; item.reject(new Error('OGS rate limit (HTTP 429) on ' + item.url)); return;
+      }
+      if (!r.ok) { L.failed++; const e = new Error('HTTP ' + r.status + ' for ' + item.url); e.status = r.status; item.reject(e); return; }
+      L.done++; L.rate = Math.min(L.baseRate, L.rate * 1.03);
+      item.resolve(r.body);
+    } finally { L.active--; notify(); pump(); }
+  }
+  function isOgsUrl(url) {
+    return typeof url === 'string' && (url.startsWith(API) || (CFG.apiBase && url.startsWith(CFG.apiBase)));
+  }
+  /* Same-origin cache already rate-limits itself against OGS. Do not also drip-feed
+     those local requests at 1.6/s — that made a cached visit take as long as a cold one. */
+  async function fetchFromCache(url, { timeout = 20000, isCancelled = () => false } = {}) {
+    let lastErr = null;
+    for (let tries = 0; tries < 3; tries++) {
+      if (isCancelled()) throw new Cancelled();
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), timeout);
+      try {
+        const res = await fetch(url, { signal: ctl.signal });
+        if (isCancelled()) throw new Cancelled();
+        const body = res.ok ? await res.json() : null;
+        if (res.status === 429) {
+          L.throttled++; notify();
+          await new Promise(r => setTimeout(r, Math.min(30000, 3000 * Math.pow(1.6, tries + 1))));
+          lastErr = Object.assign(new Error('HTTP 429 for ' + url), { status: 429 });
+          continue;
+        }
+        if (!res.ok) {
+          L.failed++; notify();
+          const e = new Error('HTTP ' + res.status + ' for ' + url);
+          e.status = res.status;
+          throw e;
+        }
+        L.done++; notify();
+        return body;
+      } catch (e) {
+        if (e && e.cancelled) throw e;
+        if (e && e.status && e.status !== 429) throw e;
+        lastErr = e;
+        if (tries >= 2) break;
+      } finally { clearTimeout(timer); }
+    }
+    L.failed++; notify();
+    throw lastErr || new Error((lastErr && lastErr.name === 'AbortError' ? 'Timed out' : 'Network error') + ' loading ' + url);
+  }
+  function enqueue(url, { priority = 5, timeout = 20000, isCancelled = () => false } = {}) {
+    if (!isOgsUrl(url)) return fetchFromCache(url, { timeout, isCancelled });
+    return new Promise((resolve, reject) => {
+      L.queue.push({ url, priority, timeout, isCancelled, resolve, reject, tries: 0, seq: ++L.seq });
+      notify(); pump();
+    });
+  }
+  function dropQueued(pred) {
+    const keep = [];
+    for (const it of L.queue) { if (pred(it)) it.reject(new Cancelled()); else keep.push(it); }
+    L.queue = keep; notify();
+  }
+
+  /* Fetch + cache.
+     Requests go to CFG.cacheEndpoint when set (a same-origin prefix or a function(path) → url),
+     otherwise directly to the public OGS API. A future shared cache can plug in here, plus
+     optional CFG.statusEndpoint / CFG.eventsEndpoint for progress of a server-side crawl.
+     Until that backend exists, everything is stored in this browser (IndexedDB, 10 GB cap). */
+  const CFG = {
+    apiBase: API,
+    cacheEndpoint: null,
+    statusEndpoint: null,
+    eventsEndpoint: null,
+    cacheCap: 10 * 1024 * 1024 * 1024
+  };
+  function resourceUrl(path) {
+    const ep = CFG.cacheEndpoint;
+    if (typeof ep === 'function') return ep(path);
+    if (ep && typeof ep === 'string') {
+      if (ep.includes('?') || ep.endsWith('=')) return ep + encodeURIComponent(path);
+      return (ep.endsWith('/') ? ep : ep + '/') + path;
+    }
+    return CFG.apiBase + path;
+  }
+  function configure(opts) {
+    if (!opts) return { ...CFG };
+    if (opts.apiBase != null) CFG.apiBase = opts.apiBase;
+    if ('cacheEndpoint' in opts) CFG.cacheEndpoint = opts.cacheEndpoint;
+    if ('statusEndpoint' in opts) CFG.statusEndpoint = opts.statusEndpoint;
+    if ('eventsEndpoint' in opts) CFG.eventsEndpoint = opts.eventsEndpoint;
+    if (opts.cacheCap != null) CFG.cacheCap = opts.cacheCap;
+    return { ...CFG };
+  }
+  function configureFromPage() {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    try {
+      if (window.OGS_CACHE_ENDPOINT) configure({ cacheEndpoint: window.OGS_CACHE_ENDPOINT });
+      if (window.OGS_STATUS_ENDPOINT) configure({ statusEndpoint: window.OGS_STATUS_ENDPOINT });
+      if (window.OGS_EVENTS_ENDPOINT) configure({ eventsEndpoint: window.OGS_EVENTS_ENDPOINT });
+      const meta = document.querySelector('meta[name="ogs-cache"]');
+      if (meta && meta.content) configure({ cacheEndpoint: meta.content });
+    } catch (e) {}
+  }
+  /* Directory of this page, always with a trailing slash. Needed so
+     "api/health" resolves to /ogs-stats/api/health when the address is
+     /ogs-stats or /ogs-stats#123 (new URL(..., location.href) would otherwise
+     go to /api/health). */
+  function pageDirUrl(href) {
+    const u = new URL(href || (typeof location !== 'undefined' ? location.href : 'http://localhost/'));
+    let path = u.pathname || '/';
+    if (/\.[a-z0-9]+$/i.test(path) && !path.endsWith('/')) path = path.replace(/[^/]+$/, '');
+    else if (!path.endsWith('/')) path += '/';
+    return u.origin + path;
+  }
+  /* When the page is served by our Node cache, api/health answers and we point
+     all requests at the same-origin cache. file:// and a missing server fall
+     back to the public OGS API + IndexedDB. Manual endpoints already set via
+     configureFromPage / window.OGS_* win and are not overwritten. */
+  async function detectServer(opt = {}) {
+    if (typeof window === 'undefined' || typeof fetch === 'undefined') return false;
+    if (CFG.cacheEndpoint && CFG.statusEndpoint) return true;
+    try {
+      if (location.protocol === 'file:') return false;
+    } catch (e) { return false; }
+    const timeout = opt.timeout || 2000;
+    const dir = pageDirUrl(location.href);
+    const healthUrl = dir + 'api/health';
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = setTimeout(() => { if (ctl) ctl.abort(); }, timeout);
+    try {
+      const r = await fetch(healthUrl, { signal: ctl ? ctl.signal : undefined, headers: { Accept: 'application/json' } });
+      if (!r.ok) return false;
+      const j = await r.json();
+      if (!j || !j.ok) return false;
+      const base = dir + 'api/';
+      const next = {};
+      if (!CFG.cacheEndpoint) next.cacheEndpoint = base + 'v1/';
+      if (!CFG.statusEndpoint) next.statusEndpoint = base + 'tournaments/';
+      if (!CFG.eventsEndpoint) next.eventsEndpoint = base + 'tournaments/';
+      if (Object.keys(next).length) configure(next);
+      return true;
+    } catch (e) {
+      return false;
+    } finally { clearTimeout(timer); }
+  }
+  function serverUrls(tid) {
+    const st = CFG.statusEndpoint;
+    const ev = CFG.eventsEndpoint || st;
+    if (!st) return null;
+    const base = st.endsWith('/') ? st : st + '/';
+    const evBase = ev.endsWith('/') ? ev : ev + '/';
+    return { status: base + tid + '/status', events: evBase + tid + '/events', games: base + tid + '/games' };
+  }
+
+  const mem = new Map(), inflight = new Map();
+  const PREFIX = 'ogsts1:';
+  let persistKind = 'memory'; // 'idb' | 'session' | 'memory'
+  let idb = null, idbOpen = null, persistBytes = 0;
+
+  function byteSize(v) {
+    try { return new TextEncoder().encode(typeof v === 'string' ? v : JSON.stringify(v)).length; } catch (e) { return 0; }
+  }
+  function recBytes(rec) { return rec.bytes || byteSize({ d: rec.d, exp: rec.exp }); }
+  function pickEvictions(entries, totalBytes, cap, incomingBytes, keepKey) {
+    const now = Date.now();
+    let bytes = totalBytes;
+    const del = [];
+    const gone = new Set();
+    for (const e of entries) {
+      if (e.key === keepKey) continue;
+      if (e.exp && e.exp < now) { del.push(e.key); gone.add(e.key); bytes -= e.bytes || 0; }
+    }
+    if (bytes + incomingBytes <= cap) return del;
+    const rest = entries.filter(e => e.key !== keepKey && !gone.has(e.key)).sort((a, b) => (a.at || 0) - (b.at || 0));
+    const target = Math.floor(cap * 0.9);
+    for (const e of rest) {
+      if (bytes + incomingBytes <= target) break;
+      del.push(e.key); bytes -= e.bytes || 0;
+    }
+    return del;
+  }
+
+  let sessionStore = null;
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem('ogsts1:__ok', '1');
+      sessionStorage.removeItem('ogsts1:__ok');
+      sessionStore = sessionStorage;
+    }
+  } catch (e) { sessionStore = null; }
+
+  function sessionMeta() {
+    const entries = [];
+    let total = 0;
+    if (!sessionStore) return { entries, total };
+    try {
+      for (let i = 0; i < sessionStore.length; i++) {
+        const k = sessionStore.key(i);
+        if (!k || k.indexOf(PREFIX) !== 0 || k === PREFIX + '__ok') continue;
+        const raw = sessionStore.getItem(k);
+        if (!raw) continue;
+        try {
+          const o = JSON.parse(raw);
+          const rec = { key: k.slice(PREFIX.length), at: o.at || 0, exp: o.exp || 0, bytes: raw.length };
+          entries.push(rec); total += rec.bytes;
+        } catch (e) {}
+      }
+    } catch (e) {}
+    return { entries, total };
+  }
+  function sessionGet(key) {
+    if (!sessionStore) return undefined;
+    try {
+      const raw = sessionStore.getItem(PREFIX + key);
+      if (!raw) return undefined;
+      const o = JSON.parse(raw);
+      if (o.exp && o.exp < Date.now()) { sessionStore.removeItem(PREFIX + key); return undefined; }
+      o.at = Date.now();
+      try { sessionStore.setItem(PREFIX + key, JSON.stringify(o)); } catch (e) {}
+      return o;
+    } catch (e) { return undefined; }
+  }
+  function sessionPut(rec) {
+    if (!sessionStore) return false;
+    const body = JSON.stringify(rec);
+    rec.bytes = body.length;
+    const { entries, total } = sessionMeta();
+    const evict = pickEvictions(entries, total, CFG.cacheCap, rec.bytes, rec.key);
+    evict.forEach(k => { try { sessionStore.removeItem(PREFIX + k); } catch (e) {} mem.delete(k); });
+    try { sessionStore.setItem(PREFIX + rec.key, body); return true; }
+    catch (e) { return false; }
+  }
+
+  function idbReq(req) {
+    return new Promise((resolve, reject) => { req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); });
+  }
+  function cacheReady() {
+    if (idbOpen) return idbOpen;
+    if (typeof indexedDB === 'undefined') {
+      persistKind = sessionStore ? 'session' : 'memory';
+      idbOpen = Promise.resolve(null);
+      return idbOpen;
+    }
+    idbOpen = new Promise(resolve => {
+      try {
+        const req = indexedDB.open('ogsts-cache', 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains('kv')) {
+            const os = db.createObjectStore('kv', { keyPath: 'key' });
+            os.createIndex('at', 'at');
+          }
+        };
+        req.onsuccess = async () => {
+          idb = req.result;
+          persistKind = 'idb';
+          try {
+            const tx = idb.transaction('kv', 'readonly');
+            const all = await idbReq(tx.objectStore('kv').getAll());
+            persistBytes = 0;
+            const now = Date.now();
+            for (const rec of all || []) {
+              if (rec.exp && rec.exp < now) continue;
+              persistBytes += rec.bytes || 0;
+            }
+          } catch (e) { persistBytes = 0; }
+          resolve(idb);
+        };
+        req.onerror = () => { persistKind = sessionStore ? 'session' : 'memory'; idb = null; resolve(null); };
+      } catch (e) { persistKind = sessionStore ? 'session' : 'memory'; resolve(null); }
+    });
+    return idbOpen;
+  }
+  async function persistGet(key) {
+    await cacheReady();
+    if (idb) {
+      try {
+        const rec = await idbReq(idb.transaction('kv', 'readonly').objectStore('kv').get(key));
+        if (!rec) return undefined;
+        if (rec.exp && rec.exp < Date.now()) {
+          try { idb.transaction('kv', 'readwrite').objectStore('kv').delete(key); persistBytes = Math.max(0, persistBytes - (rec.bytes || 0)); } catch (e) {}
+          return undefined;
+        }
+        rec.at = Date.now();
+        try { idb.transaction('kv', 'readwrite').objectStore('kv').put(rec); } catch (e) {}
+        return rec;
+      } catch (e) { return undefined; }
+    }
+    return sessionGet(key);
+  }
+  async function persistGetMany(keys) {
+    await cacheReady();
+    const out = new Map();
+    if (!keys.length) return out;
+    if (idb) {
+      try {
+        const tx = idb.transaction('kv', 'readonly');
+        const store = tx.objectStore('kv');
+        await Promise.all(keys.map(async k => {
+          try {
+            const rec = await idbReq(store.get(k));
+            if (rec && !(rec.exp && rec.exp < Date.now())) out.set(k, rec);
+          } catch (e) {}
+        }));
+      } catch (e) {}
+      return out;
+    }
+    if (sessionStore) keys.forEach(k => { const rec = sessionGet(k); if (rec) out.set(k, rec); });
+    return out;
+  }
+  async function persistDelete(keys) {
+    if (!keys.length) return;
+    await cacheReady();
+    if (idb) {
+      try {
+        const tx = idb.transaction('kv', 'readwrite');
+        const store = tx.objectStore('kv');
+        for (const k of keys) {
+          try {
+            const rec = await idbReq(store.get(k));
+            store.delete(k);
+            if (rec) persistBytes = Math.max(0, persistBytes - (rec.bytes || 0));
+            mem.delete(k);
+          } catch (e) {}
+        }
+      } catch (e) {}
+      return;
+    }
+    if (sessionStore) keys.forEach(k => { try { sessionStore.removeItem(PREFIX + k); } catch (e) {} mem.delete(k); });
+  }
+  async function persistPut(rec) {
+    await cacheReady();
+    rec.at = rec.at || Date.now();
+    rec.bytes = recBytes(rec);
+    if (idb) {
+      try {
+        const tx0 = idb.transaction('kv', 'readonly');
+        const all = await idbReq(tx0.objectStore('kv').getAll());
+        const entries = (all || []).map(r => ({ key: r.key, at: r.at || 0, exp: r.exp || 0, bytes: r.bytes || 0 }));
+        let total = 0; entries.forEach(e => { total += e.bytes; });
+        persistBytes = total;
+        const evict = pickEvictions(entries, total, CFG.cacheCap, rec.bytes, rec.key);
+        if (evict.length) await persistDelete(evict);
+        const existing = entries.find(e => e.key === rec.key);
+        if (existing) persistBytes -= existing.bytes;
+        await idbReq(idb.transaction('kv', 'readwrite').objectStore('kv').put(rec));
+        persistBytes += rec.bytes;
+        return true;
+      } catch (e) {
+        // Quota: evict half and retry once
+        try {
+          const all = await idbReq(idb.transaction('kv', 'readonly').objectStore('kv').getAll());
+          const entries = (all || []).map(r => ({ key: r.key, at: r.at || 0, exp: r.exp || 0, bytes: r.bytes || 0 }));
+          let total = 0; entries.forEach(e => { total += e.bytes; });
+          const evict = pickEvictions(entries, total, Math.min(CFG.cacheCap, total * 0.5), rec.bytes, rec.key);
+          await persistDelete(evict);
+          await idbReq(idb.transaction('kv', 'readwrite').objectStore('kv').put(rec));
+          return true;
+        } catch (e2) { return false; }
+      }
+    }
+    return sessionPut(rec);
+  }
+  async function cacheGet(key) {
+    const m = mem.get(key);
+    if (m && (m.exp === 0 || m.exp > Date.now())) { m.at = Date.now(); return m.d; }
+    const rec = await persistGet(key);
+    if (!rec) return undefined;
+    mem.set(key, rec);
+    return rec.d;
+  }
+  async function cacheGetMany(keys) {
+    const out = [];
+    const missing = [];
+    for (const key of keys) {
+      const m = mem.get(key);
+      if (m && (m.exp === 0 || m.exp > Date.now())) out.push(m.d);
+      else missing.push(key);
+    }
+    if (missing.length) {
+      const got = await persistGetMany(missing);
+      for (const key of missing) {
+        const rec = got.get(key);
+        if (rec) { mem.set(key, rec); out.push(rec.d); }
+      }
+    }
+    return out;
+  }
+  function cacheSet(key, d, ttl) {
+    const rec = { key, d, exp: ttl === Infinity ? 0 : Date.now() + ttl, at: Date.now() };
+    rec.bytes = recBytes(rec);
+    mem.set(key, rec);
+    return persistPut(rec);
+  }
+  async function cacheStats() {
+    await cacheReady();
+    if (idb) {
+      try {
+        const all = await idbReq(idb.transaction('kv', 'readonly').objectStore('kv').getAll());
+        let bytes = 0, count = 0;
+        for (const rec of all || []) { bytes += rec.bytes || 0; count++; }
+        persistBytes = bytes;
+        return { bytes, count, cap: CFG.cacheCap, backend: persistKind };
+      } catch (e) {}
+    }
+    if (persistKind === 'session') {
+      const { entries, total } = sessionMeta();
+      return { bytes: total, count: entries.length, cap: CFG.cacheCap, backend: persistKind };
+    }
+    let bytes = 0; mem.forEach(r => { bytes += r.bytes || recBytes(r); });
+    return { bytes, count: mem.size, cap: CFG.cacheCap, backend: persistKind };
+  }
+  async function cacheClear() {
+    mem.clear();
+    await cacheReady();
+    if (idb) {
+      try { await idbReq(idb.transaction('kv', 'readwrite').objectStore('kv').clear()); persistBytes = 0; } catch (e) {}
+    }
+    if (sessionStore) {
+      const { entries } = sessionMeta();
+      entries.forEach(e => { try { sessionStore.removeItem(PREFIX + e.key); } catch (err) {} });
+    }
+  }
+  function api(path, { key = path, priority = 5, ttl = 5 * 60e3, ttlFn = null, slim = x => x, timeout = 20000, isCancelled } = {}) {
+    if (inflight.has(key)) return inflight.get(key);
+    const p = (async () => {
+      const c = await cacheGet(key);
+      if (c !== undefined) return c;
+      const raw = await enqueue(resourceUrl(path), { priority, timeout, isCancelled });
+      const d = slim(raw);
+      cacheSet(key, d, ttlFn ? ttlFn(d) : ttl);
+      return d;
+    })().finally(() => inflight.delete(key));
+    inflight.set(key, p);
+    return p;
+  }
+
+  /* ---------- slimmers (keep only what the app uses, so sessionStorage holds more) ---------- */
+  function slimTournament(t) {
+    const tcp = t.time_control_parameters || {};
+    return { id: t.id, name: t.name, description: t.description || '', type: t.tournament_type, director: t.director ? { id: t.director.id, username: t.director.username } : null,
+      tcp, rules: t.rules, handicap: t.handicap, board: t.board_size, started: t.started ? Date.parse(t.started) : null,
+      ended: t.ended ? Date.parse(t.ended) : null, timeStart: t.time_start ? Date.parse(t.time_start) : null,
+      activeRound: t.active_round, settings: t.settings || {}, roundsMeta: t.rounds || [], group: t.group ? { id: t.group.id, name: t.group.name } : null,
+      disableVacation: !!t.disable_vacation, ranked: t.ranked, exclusivity: t.exclusivity, minRanking: t.min_ranking, maxRanking: t.max_ranking };
+  }
+  function slimRounds(rs) {
+    return (rs || []).map(r => ({ n: r.round_number, byes: r.byes || [], m: (r.matches || []).map(m => [m.black, m.white, m.result, m.gameid]) }));
+  }
+  function slimPlayersPage(p) {
+    return { count: p.count, next: p.next, results: (p.results || []).map(r => {
+      const pl = r.player || {}; const o = pl.ratings && pl.ratings.overall;
+      return { id: pl.id, username: pl.username, country: pl.country, ranking: num(pl.ranking), dev: o ? o.deviation : null, pro: !!pl.professional,
+        points: num(r.points), sos: num(r.sos), sodos: num(r.sodos), net: num(r.net_points), trank: r.rank || 0,
+        dq: !!r.disqualified, resigned: !!r.resigned, eliminated: !!r.eliminated };
+    }) };
+  }
+  function slimMoves(moves) { return (moves || []).map(m => [m[0], m[1], Math.round(Number(m[2]) || 0)]); }
+  function slimClock(c) {
+    if (!c) return null;
+    const pt = x => x ? { thinking_time: x.thinking_time, periods: x.periods, period_time: x.period_time, moves_left: x.moves_left, block_time: x.block_time } : null;
+    return { current_player: c.current_player, last_move: c.last_move, expiration: c.expiration, paused_since: c.paused_since,
+      black_time: pt(c.black_time), white_time: pt(c.white_time), black_player_id: c.black_player_id, white_player_id: c.white_player_id };
+  }
+  function slimGame(g) {
+    const gd = g.gamedata || {};
+    const hr = g.historical_ratings || {};
+    const side = c => { const p = (g.players || {})[c] || {}; const h = hr[c] || {}; const rr = rankFromRatings(h.ratings);
+      return { id: p.id || (c === 'black' ? g.black : g.white), username: p.username || h.username || '?', country: p.country || h.country, rank: rr.rank, provisional: rr.provisional }; };
+    const ended = g.ended ? Date.parse(g.ended) : null;
+    return { id: g.id, round: g.tournament_round, started: g.started ? Date.parse(g.started) : (gd.start_time ? gd.start_time * 1000 : null), ended,
+      outcome: g.outcome || '', annulled: !!g.annulled, blackLost: g.black_lost, whiteLost: g.white_lost,
+      black: side('black'), white: side('white'), width: g.width || gd.width, height: g.height || gd.height, handicap: g.handicap || 0, komi: num(g.komi),
+      moves: slimMoves(gd.moves), initial: gd.initial_state || null, initialPlayer: gd.initial_player || 'black', phase: gd.phase || (ended ? 'finished' : 'play'),
+      clock: ended ? null : slimClock(gd.clock), pause_control: ended ? null : (gd.pause_control || null), paused_since: gd.paused_since || null,
+      tc: gd.time_control || null, weekends: !!(g.pause_on_weekends || (gd.time_control && gd.time_control.pause_on_weekends)),
+      disableVac: !!gd.disable_vacation, src: 'game' };
+  }
+  function slimLiveFromFull(ag) {
+    const j = ag.json || {};
+    const pl = j.players || {};
+    const side = c => ({ id: c === 'black' ? j.black_player_id : j.white_player_id, username: (pl[c] || {}).username || '?', rank: num((pl[c] || {}).rank), provisional: false });
+    return { id: ag.id, round: j.tournament_round, tournament: j.tournament_id, started: j.start_time ? j.start_time * 1000 : null, ended: null, outcome: '',
+      annulled: false, black: side('black'), white: side('white'), width: j.width, height: j.height, handicap: j.handicap || 0, komi: num(j.komi),
+      moves: slimMoves(j.moves), initial: j.initial_state || null, initialPlayer: j.initial_player || 'black', phase: j.phase || 'play',
+      clock: slimClock(j.clock), pause_control: j.pause_control || null, paused_since: j.paused_since || null, tc: j.time_control || null,
+      weekends: !!(j.pause_on_weekends || (j.time_control && j.time_control.pause_on_weekends)), disableVac: !!(j.disable_vacation || ag.disable_vacation), src: 'full' };
+  }
+  function slimFull(f, tid) {
+    const u = f.user || {};
+    const rr = rankFromRatings(u.ratings);
+    return { id: u.id, username: u.username, country: u.country, supporter: !!u.supporter, vacationLeft: num(u.vacation_left), onVacation: !!u.on_vacation,
+      ranking: num(u.ranking), provisional: rr.provisional, fetchedAt: Date.now(),
+      games: (f.active_games || []).filter(g => g.json && Number(g.json.tournament_id) === Number(tid)).map(slimLiveFromFull) };
+  }
+
+  /* ---------- API wrappers ---------- */
+  const getTournament = (id, o) => api(`tournaments/${id}`, { ...o, key: 't:' + id, slim: slimTournament, ttl: 5 * 60e3 });
+  const getRounds = (id, o) => api(`tournaments/${id}/rounds`, { ...o, key: 'r:' + id, slim: slimRounds, ttl: 5 * 60e3, timeout: 45000 });
+  const getPlayersPage = (id, page, o) => api(`tournaments/${id}/players?page_size=100&page=${page}`, { ...o, key: `p:${id}:${page}`, slim: slimPlayersPage, ttl: 10 * 60e3 });
+  const getGame = (gid, o) => api(`games/${gid}`, { ...o, key: 'g:' + gid, slim: slimGame, ttlFn: d => (d.ended ? Infinity : 10 * 60e3) });
+  const getFull = (pid, tid, o) => api(`players/${pid}/full`, { ...o, key: `f:${pid}:${tid}`, slim: f => slimFull(f, tid), ttl: 10 * 60e3 });
+
+  /* ---------- clock + vacation helpers ---------- */
+  function isWeekendUTC(ms) { const d = new Date(ms).getUTCDay(); return d === 6 || d === 0; }
+  /* active (clock-running) ms between a and b when weekends (Sat+Sun UTC) are paused */
+  function activeBetween(a, b, weekends) {
+    if (!(b > a)) return 0;
+    if (!weekends) return b - a;
+    let t = a, act = 0;
+    while (t < b) {
+      const next = Math.min(b, Math.floor(t / DAY) * DAY + DAY);
+      if (!isWeekendUTC(t)) act += next - t;
+      t = next;
+    }
+    return act;
+  }
+  /* wall-clock time needed to consume `active` ms starting at `start` with weekend pauses */
+  function wallForActive(start, active, weekends) {
+    if (!weekends || active <= 0) return Math.max(0, active);
+    let t = start, left = active, guard = 0;
+    while (left > 0 && guard++ < 200000) {
+      const next = Math.floor(t / DAY) * DAY + DAY;
+      if (!isWeekendUTC(t)) { const take = Math.min(left, next - t); left -= take; t += take; } else t = next;
+    }
+    return t - start;
+  }
+  function clockTotalSec(pt, tc) {
+    if (!pt) return null;
+    if (typeof pt === 'number') return pt;
+    let s = Number(pt.thinking_time) || 0;
+    if (pt.periods && pt.period_time) s += pt.periods * pt.period_time;
+    if (pt.block_time) s += Number(pt.block_time) || 0;
+    if (!s && tc && tc.per_move) s = tc.per_move;
+    return s;
+  }
+  /* Vacation policy (forums.online-go.com/t/query-about-my-vacation-time/2024, confirmed by anoek Aug 29 2026):
+     non-supporters max 30 days, regain 1 day per 8 days off vacation; supporters max 60 days, 1 day per 5 days. */
+  function vacPolicy(supporter) { return supporter ? { cap: 60 * DAY, rate: 1 / 5 } : { cap: 30 * DAY, rate: 1 / 8 }; }
+
+  /* Analyse one unfinished game's clock right now */
+  function gameClockState(g, players, t, now) {
+    const c = g.clock || {};
+    const cpId = c.current_player;
+    const cpColor = cpId === g.black.id ? 'black' : cpId === g.white.id ? 'white' : null;
+    const oppId = cpColor === 'black' ? g.white.id : g.black.id;
+    const pc = g.pause_control || {};
+    const vacKeys = Object.keys(pc).filter(k => /^vacation-\d+$/.test(k)).map(k => Number(k.slice(9)));
+    const weekendPaused = !!pc.weekend;
+    const playerPaused = !!pc.paused;
+    const stoneRemoval = !!pc['stone-removal'] || g.phase === 'stone removal';
+    const lastMove = Number(c.last_move) || (g.started || now);
+    const tcSystem = (g.tc && (g.tc.system || g.tc.time_control)) || (t.tcp && t.tcp.system) || 'unknown';
+    const noClock = tcSystem === 'none';
+    const vacAllowed = !(t.disableVacation || g.disableVac);
+    // clock stops while any player in the game is on vacation; use paused_since if the pause began after the last move
+    let stopAt = now;
+    const pausedSince = Number(c.paused_since || g.paused_since) || null;
+    if ((vacKeys.length || playerPaused) && pausedSince && pausedSince > lastMove) stopAt = pausedSince;
+    const activeElapsed = activeBetween(lastMove, stopAt, g.weekends);
+    const total = clockTotalSec(cpColor ? c[cpColor + '_time'] : null, g.tc);
+    const clockLeft = (total == null || noClock) ? null : Math.max(0, total * SEC - activeElapsed);
+    const cp = players.get(cpId), opp = players.get(oppId);
+    // "stall date": if the player to move never moves again, when does the game end by timeout?
+    let stall = null, stallParts = null;
+    if (clockLeft != null && cpColor) {
+      let frozen = 0;
+      const cpVac = cp && cp.vacationLeft != null ? cp.vacationLeft * SEC : null;
+      const pol = vacPolicy(cp && cp.supporter);
+      if (vacAllowed && opp && opp.onVacation && opp.vacationLeft != null) frozen = Math.max(frozen, opp.vacationLeft * SEC);
+      let vacUse = 0;
+      if (vacAllowed && cpVac != null) {
+        const clockWall = wallForActive(now + frozen, clockLeft, g.weekends);
+        if (cp.onVacation) { frozen = Math.max(frozen, cpVac); vacUse = Math.min(pol.cap, clockLeft * pol.rate); }
+        else vacUse = Math.min(pol.cap, cpVac + clockWall * pol.rate);
+        const clockWall2 = wallForActive(now + frozen, clockLeft, g.weekends);
+        stall = now + frozen + clockWall2 + vacUse;
+        stallParts = { frozen, clockWall: clockWall2, vacUse, knownVac: true };
+      } else {
+        const clockWall = wallForActive(now + frozen, clockLeft, g.weekends);
+        stall = now + frozen + clockWall;
+        stallParts = { frozen, clockWall, vacUse: 0, knownVac: !vacAllowed };
+      }
+    }
+    return { cpId, cpColor, oppId, idle: Math.max(0, now - lastMove), lastMove, clockLeft, stall, stallParts, vacKeys, weekendPaused,
+      playerPaused, stoneRemoval, noClock, vacAllowed, tcSystem };
+  }
+
+  /* split a game's move times by color */
+  function moveTimesByColor(g) {
+    const out = { black: [], white: [] };
+    const hcFree = g.handicap > 1 && (!g.initial || !g.initial.black);
+    let color = g.initialPlayer === 'white' ? 'white' : 'black';
+    g.moves.forEach((m, i) => {
+      const t = m[2];
+      if (t > 0) out[color].push(t);
+      if (!(hcFree && i < g.handicap - 1)) color = color === 'black' ? 'white' : 'black';
+    });
+    return out;
+  }
+
+  /* ---------- prediction: Monte Carlo over unfinished games ---------- */
+  /* Backtest (scratch/bt2.cjs): 56 checkpoints (10%..90% through rounds 6-9) of finished tournaments 70619 and 59247,
+     analog model with kFrac 0.3, paceScale 0.5: the real round end fell inside the simulated 5-95% band 74% of the time
+     (inside 10-90%: 62%); misses were mostly EARLIER than the band; median error: prediction ~20% of the remaining time too late. */
+  const BACKTEST = { checkpoints: 56, rounds: 8, tournaments: [70619, 59247], in5to95: 0.74, in10to90: 0.62, lateBiasOfRemaining: 0.2 };
+  const ASSUME = {
+    ownWeight: 0.6,     // weight on the game's own per-player pace (scaled down when <20 own moves)
+    ownFull: 20,
+    sims: 1000,
+    overrunFrac: 0.10,  // if a game is already longer than every sampled finished game: up to 10% more moves
+    overrunMin: 6,
+    model: 'analog',
+    kMin: 10,
+    kFrac: 0.3,
+    paceScale: 0.5,
+  };
+  function predict(ctx) {
+    const { holdouts, pool, now, seed = 12345, sims = ASSUME.sims } = ctx;
+    const rnd = mulberry32(seed);
+    const poolTimes = Float64Array.from(pool.moveTimes).sort();
+    const totals = Int32Array.from(pool.totals).sort();
+    const G = holdouts.length;
+    if (!G) return null;
+    const prepared = holdouts.map(h => {
+      const byColor = moveTimesByColor(h.game);
+      const cur = h.cs.cpColor || 'black', other = cur === 'black' ? 'white' : 'black';
+      const ownCur = Float64Array.from(byColor[cur]).sort(), ownOth = Float64Array.from(byColor[other]).sort();
+      const m = h.game.moves.length;
+      const tStart = upperBound(totals, m);
+      return { h, ownCur, ownOth, m, tStart, wCur: ASSUME.ownWeight * Math.min(1, ownCur.length / ASSUME.ownFull), wOth: ASSUME.ownWeight * Math.min(1, ownOth.length / ASSUME.ownFull),
+        stallRel: h.cs.stall != null ? h.cs.stall - now : Infinity, idle: h.cs.idle, ends: new Float64Array(sims), lastCount: 0, stallCount: 0, overrun: tStart >= totals.length };
+    });
+    const pick = (arr) => arr[Math.floor(rnd() * arr.length)];
+    function drawMove(own, w) {
+      if (own.length && rnd() < w) return pick(own);
+      return poolTimes.length ? pick(poolTimes) : (own.length ? pick(own) : DAY);
+    }
+    const roundEnds = new Float64Array(sims);
+    for (let s = 0; s < sims; s++) {
+      let mx = -Infinity, mxi = -1;
+      for (let gi = 0; gi < G; gi++) {
+        const p = prepared[gi];
+        let end;
+        if (p.h.cs.stoneRemoval) { end = now + Math.min(p.stallRel, (poolTimes.length ? pick(poolTimes) : DAY)); }
+        else {
+          // 1) the move currently pending, conditional on it lasting longer than the idle time so far
+          const iOwn = upperBound(p.ownCur, p.idle), iPool = upperBound(poolTimes, p.idle);
+          const kOwn = p.ownCur.length - iOwn, kPool = poolTimes.length - iPool;
+          const mOwn = p.ownCur.length ? p.wCur * kOwn / p.ownCur.length : 0;
+          const mPool = poolTimes.length ? (1 - (p.ownCur.length ? p.wCur : 0)) * kPool / poolTimes.length : 0;
+          let wait, stalled = false;
+          if (mOwn + mPool <= 0) { stalled = true; }
+          else {
+            const v = (rnd() * (mOwn + mPool) < mOwn) ? p.ownCur[iOwn + Math.floor(rnd() * kOwn)] : poolTimes[iPool + Math.floor(rnd() * kPool)];
+            wait = v - p.idle;
+            if (wait >= p.stallRel) stalled = true;
+          }
+          if (stalled) { end = now + p.stallRel; if (!Number.isFinite(end)) end = now + p.idle * 2 + 30 * DAY; p.stallCount++; }
+          else {
+            // 2) remaining moves after this one, from finished games in this tournament that were longer than this game is now
+            let R;
+            if (!p.overrun) R = totals[p.tStart + Math.floor(rnd() * (totals.length - p.tStart))] - p.m - 1;
+            else R = Math.floor(rnd() * Math.max(ASSUME.overrunMin, ASSUME.overrunFrac * p.m));
+            let sum = wait;
+            for (let k = 0; k < R; k++) sum += (k % 2 === 0) ? drawMove(p.ownOth, p.wOth) : drawMove(p.ownCur, p.wCur);
+            end = now + sum;
+          }
+        }
+        p.ends[s] = end;
+        if (end > mx) { mx = end; mxi = gi; }
+      }
+      roundEnds[s] = mx;
+      if (mxi >= 0) prepared[mxi].lastCount++;
+    }
+    const sorted = Float64Array.from(roundEnds).sort();
+    const games = prepared.map(p => {
+      const e = Float64Array.from(p.ends).sort();
+      return { id: p.h.game.id, p10: quantile(e, 0.1), p50: quantile(e, 0.5), p90: quantile(e, 0.9), pLast: p.lastCount / sims, pStall: p.stallCount / sims, overrun: p.overrun, h: p.h };
+    }).sort((a, b) => b.pLast - a.pLast || b.p50 - a.p50);
+    return { sims, roundEnds: sorted, p10: quantile(sorted, 0.1), p25: quantile(sorted, 0.25), p50: quantile(sorted, 0.5), p75: quantile(sorted, 0.75), p90: quantile(sorted, 0.9), games,
+      poolMoves: poolTimes.length, poolGames: totals.length, poolMedianMove: quantile(poolTimes, 0.5), poolMedianTotal: quantile(totals, 0.5) };
+  }
+
+
+  /* ---------- prediction model B ("analog games"): for each open game, find finished games of this tournament that
+     reached the same move number, were still running after the same idle time, and had the most similar pace so far.
+     Their actual remaining time (which already contains their vacations, weekend pauses, resignations and timeouts)
+     is the sample for how much longer this game will take. ---------- */
+  function predictAnalog(ctx) {
+    const { holdouts, pool, now, seed = 12345, sims = ASSUME.sims } = ctx;
+    const rnd = mulberry32(seed);
+    const series = pool.series || [];
+    const G = holdouts.length;
+    if (!G) return null;
+    const prepared = holdouts.map(h => {
+      const g = h.game, m = g.moves.length;
+      const elapsedToLast = g.moves.reduce((s, x) => s + (x[2] > 0 ? x[2] : 0), 0);
+      const paceG = m > 0 ? Math.max(1, elapsedToLast) / m : null;
+      const idle = h.cs.idle;
+      const elig = [];
+      for (const q of series) {
+        if (q.T < m) continue;
+        const left = q.dur - q.cum[m];
+        if (!(left > idle)) continue;
+        const paceQ = m > 0 ? Math.max(1, q.cum[m]) / m : null;
+        elig.push({ left: left - idle, dist: (paceG && paceQ) ? Math.abs(Math.log(paceQ / paceG)) : 0, ratio: (paceG && paceQ) ? paceG / paceQ : 1 });
+      }
+      elig.sort((a, b) => a.dist - b.dist);
+      const k = Math.min(elig.length, Math.max(ASSUME.kMin, Math.ceil(ASSUME.kFrac * elig.length)));
+      const nb = elig.slice(0, k);
+      const stallRel = h.cs.stall != null ? h.cs.stall - now : null;
+      return { h, m, nb, stallRel, idle, ends: new Float64Array(sims), lastCount: 0, stallCount: 0, overrun: nb.length === 0 };
+    });
+    const roundEnds = new Float64Array(sims);
+    for (let s = 0; s < sims; s++) {
+      let mx = -Infinity, mxi = -1;
+      for (let gi = 0; gi < G; gi++) {
+        const p = prepared[gi];
+        let end;
+        if (p.nb.length) {
+          const q = p.nb[Math.floor(rnd() * p.nb.length)];
+          end = now + q.left * Math.pow(q.ratio, ASSUME.paceScale);
+        } else if (p.stallRel != null) { end = now + p.stallRel; p.stallCount++; }
+        else { end = now + p.idle * (0.5 + rnd()); p.stallCount++; }
+        p.ends[s] = end;
+        if (end > mx) { mx = end; mxi = gi; }
+      }
+      roundEnds[s] = mx;
+      if (mxi >= 0) prepared[mxi].lastCount++;
+    }
+    const sorted = Float64Array.from(roundEnds).sort();
+    const games = prepared.map(p => {
+      const e = Float64Array.from(p.ends).sort();
+      return { id: p.h.game.id, p10: quantile(e, 0.1), p50: quantile(e, 0.5), p90: quantile(e, 0.9), pLast: p.lastCount / sims, pStall: p.stallCount / sims, overrun: p.overrun, analogs: p.nb.length, h: p.h };
+    }).sort((a, b) => b.pLast - a.pLast || b.p50 - a.p50);
+    const pt = Float64Array.from(pool.moveTimes || []).sort(), tt = Int32Array.from(pool.totals || []).sort();
+    return { model: 'analog', sims, roundEnds: sorted, p05: quantile(sorted, 0.05), p95: quantile(sorted, 0.95), p10: quantile(sorted, 0.1), p25: quantile(sorted, 0.25), p50: quantile(sorted, 0.5), p75: quantile(sorted, 0.75), p90: quantile(sorted, 0.9), games,
+      poolMoves: pt.length, poolGames: series.length, poolMedianMove: quantile(pt, 0.5), poolMedianTotal: quantile(tt, 0.5) };
+  }
+
+  function predictTournamentEnd(ctx) {
+    const { roundEnds, remainingRounds, pastDurations, currentRoundStart, seed = 999 } = ctx;
+    if (remainingRounds == null || !roundEnds || !roundEnds.length) return null;
+    const rnd = mulberry32(seed);
+    const pool = pastDurations.length ? pastDurations : Array.from(roundEnds, e => e - currentRoundStart);
+    const out = new Float64Array(roundEnds.length);
+    for (let i = 0; i < roundEnds.length; i++) {
+      let t = roundEnds[i];
+      for (let r = 0; r < remainingRounds; r++) t += pool[Math.floor(rnd() * pool.length)];
+      out[i] = t;
+    }
+    out.sort();
+    return { p05: quantile(out, 0.05), p10: quantile(out, 0.1), p50: quantile(out, 0.5), p90: quantile(out, 0.9), p95: quantile(out, 0.95), usedPast: pastDurations.length > 0, nExamples: pool.length, remainingRounds };
+  }
+
+  /* ---------- whole-tournament analysis ---------- */
+  function pickSample(matches, n, seed) {
+    if (matches.length <= n) return matches.slice();
+    const rnd = mulberry32(seed); const a = matches.slice();
+    for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+    return a.slice(0, n);
+  }
+
+  function attachGame(M, g) {
+    if (!M || !g) return;
+    const prev = M.games.get(g.id);
+    if (!prev || (g.src === 'game' && prev.src !== 'game' && g.ended) || (!prev.ended && g.src === 'full')) M.games.set(g.id, g);
+  }
+  function gameInventory(M) {
+    let total = 0, have = 0;
+    if (M && M.rounds) M.rounds.forEach(r => r.m.forEach(m => {
+      total++;
+      const g = M.games.get(m[3]);
+      if (g && g.src === 'game') have++;
+    }));
+    return { have, total };
+  }
+  function refreshPrediction(M, now) {
+    now = now || Date.now();
+    M.now = now;
+    const fin = [...M.games.values()].filter(g => g.ended && g.moves);
+    M.pool = buildPool(fin);
+    if (M.holdouts && M.holdouts.length) {
+      for (const h of M.holdouts) h.cs = gameClockState(h.game, M.fulls, M.t, now);
+      M.prediction = (ASSUME.model === 'analog' ? predictAnalog : predict)({ holdouts: M.holdouts, pool: M.pool, now, seed: M.tid });
+      const cur = M.roundInfo.find(r => r.n === M.currentRound);
+      const past = M.roundInfo.filter(r => r.duration != null).map(r => r.duration);
+      if (cur && cur.start && M.prediction) past.push(M.prediction.p50 - cur.start);
+      const numRounds = M.t.type === 'roundrobin' ? 1 : num(M.t.settings.num_rounds);
+      M.tournamentEnd = predictTournamentEnd({
+        roundEnds: M.prediction.roundEnds,
+        remainingRounds: numRounds != null && M.currentRound != null ? Math.max(0, numRounds - M.currentRound) : null,
+        pastDurations: past, currentRoundStart: cur ? cur.start : now
+      });
+    }
+    return M;
+  }
+  /* Background crawl of every game in a tournament the user asked for. Not started on a timer.
+     When a same-origin cache is present, startServerSync joins (or starts) the shared server
+     crawl, which keeps going if this tab closes. Otherwise the crawl runs in this browser
+     and is saved to IndexedDB for the next visit here. */
+  async function startServerSync(M, opt = {}) {
+    const isCancelled = opt.isCancelled || (() => false);
+    const onFill = opt.onFill || (() => {});
+    const now = () => opt.now || Date.now();
+    if (!M || !M.tid) return { have: 0, total: 0, done: true, source: 'server' };
+    const urls = serverUrls(M.tid);
+    if (!urls) return startFill(M, opt);
+    let lastSeq = 0, lastPred = 0, es = null, pollTimer = null, stopped = false;
+    function report(extra) {
+      const inv = gameInventory(M);
+      const total = (extra && extra.total) || inv.total;
+      const done = !!(extra && extra.done) || (inv.have >= total && total > 0);
+      onFill({ have: inv.have, total, added: inv.have, done, source: 'server', state: extra && extra.state });
+      return { have: inv.have, total, done, source: 'server' };
+    }
+    function maybePredict(force) {
+      const inv = gameInventory(M);
+      if (force || inv.have - lastPred >= 80) {
+        lastPred = inv.have;
+        try { refreshPrediction(M, now()); } catch (e) {}
+      }
+    }
+    async function pullSince() {
+      const r = await fetch(urls.games + '?since=' + lastSeq + '&limit=200');
+      if (!r.ok) return null;
+      const j = await r.json();
+      if (j.games && j.games.length) {
+        for (const raw of j.games) {
+          const g = raw && raw.src === 'game' && raw.moves ? raw : slimGame(raw);
+          attachGame(M, g);
+        }
+      }
+      if (j.next != null) lastSeq = j.next;
+      else lastSeq += (j.games && j.games.length) || 0;
+      return j;
+    }
+    async function catchUp() {
+      let last = null;
+      for (let i = 0; i < 200; i++) {
+        if (isCancelled()) return last;
+        const j = await pullSince();
+        last = j;
+        if (j) {
+          maybePredict(false);
+          const inv = gameInventory(M);
+          const total = j.total || inv.total;
+          report({ total, state: j.state, done: j.state === 'done' && inv.have >= total });
+        }
+        if (!j || !j.games || j.games.length < 200 || (j.next != null && j.seq != null && j.next >= j.seq)) return j;
+      }
+      return last;
+    }
+    function stopStream() {
+      stopped = true;
+      if (es) { try { es.close(); } catch (e) {} es = null; }
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    }
+    try {
+      await fetch(urls.status).catch(() => null);
+      await catchUp();
+      maybePredict(true);
+      let st = report();
+      if (st.done || isCancelled()) { stopStream(); return st; }
+
+      const onTick = async (fromEvent) => {
+        if (isCancelled() || stopped) { stopStream(); return; }
+        try {
+          if (!fromEvent) {
+            const r = await fetch(urls.status);
+            if (r.ok) fromEvent = await r.json();
+          }
+          await catchUp();
+          maybePredict(fromEvent && fromEvent.state === 'done');
+          const inv = gameInventory(M);
+          const total = (fromEvent && fromEvent.total) || inv.total;
+          const done = (fromEvent && fromEvent.state === 'done' && inv.have >= total) || (inv.have >= total && total > 0);
+          report({ total, done, state: fromEvent && fromEvent.state });
+          if (done) stopStream();
+        } catch (e) {}
+      };
+
+      if (typeof EventSource !== 'undefined') {
+        try {
+          es = new EventSource(urls.events);
+          const onMsg = ev => {
+            let data = null;
+            try { data = JSON.parse(ev.data); } catch (e) {}
+            onTick(data);
+          };
+          es.addEventListener('progress', onMsg);
+          es.addEventListener('done', onMsg);
+          es.onmessage = onMsg;
+        } catch (e) { es = null; }
+      }
+      pollTimer = setInterval(() => { onTick(null); }, es ? 5000 : 2000);
+
+      await new Promise(resolve => {
+        const wait = setInterval(() => {
+          if (stopped || isCancelled()) { clearInterval(wait); resolve(); }
+        }, 250);
+      });
+      if (isCancelled()) stopStream();
+      else {
+        await catchUp().catch(() => {});
+        maybePredict(true);
+      }
+      return report({ done: gameInventory(M).have >= gameInventory(M).total });
+    } catch (e) {
+      stopStream();
+      throw e;
+    }
+  }
+  async function startFill(M, opt = {}) {
+    const isCancelled = opt.isCancelled || (() => false);
+    const onFill = opt.onFill || (() => {});
+    const now = () => opt.now || Date.now();
+    if (!M || !M.rounds) return { have: 0, total: 0, done: true };
+    const ids = [];
+    M.rounds.forEach(r => r.m.forEach(m => ids.push(m[3])));
+    const missing = ids.filter(gid => {
+      const g = M.games.get(gid);
+      return !(g && g.src === 'game');
+    });
+    let inv = gameInventory(M);
+    onFill({ have: inv.have, total: inv.total, added: 0, done: !missing.length });
+    if (!missing.length || isCancelled()) return { ...inv, added: 0, done: true };
+    const BATCH = 20;
+    let added = 0, lastPred = 0;
+    for (let i = 0; i < missing.length; i += BATCH) {
+      if (isCancelled()) break;
+      const slice = missing.slice(i, i + BATCH);
+      const games = await Promise.all(slice.map(gid => getGame(gid, { priority: 6, isCancelled }).catch(e => {
+        if (e && e.cancelled) throw e;
+        if (M.errors) M.errors.push('Game ' + gid + ': ' + (e && e.message ? e.message : e));
+        return null;
+      })));
+      if (isCancelled()) break;
+      for (const g of games) attachGame(M, g);
+      added += slice.length;
+      inv = gameInventory(M);
+      if (added - lastPred >= 80 || i + BATCH >= missing.length) {
+        lastPred = added;
+        try { refreshPrediction(M, now()); } catch (e) {}
+      }
+      onFill({ have: inv.have, total: inv.total, added, done: false });
+    }
+    if (!isCancelled()) {
+      try { refreshPrediction(M, now()); } catch (e) {}
+    }
+    inv = gameInventory(M);
+    const done = inv.have >= inv.total || isCancelled();
+    onFill({ have: inv.have, total: inv.total, added, done: !isCancelled() && inv.have >= inv.total });
+    return { ...inv, added, done: !isCancelled() && inv.have >= inv.total };
+  }
+
+  async function analyze(tid, opt = {}) {
+    const isCancelled = opt.isCancelled || (() => false);
+    const progress = opt.onProgress || (() => {});
+    const emit = opt.onUpdate || (() => {});
+    const now = opt.now || Date.now();
+    const sampleSize = opt.sampleSize || 80;
+    const C = { isCancelled };
+    const M = { tid, now, t: null, rounds: null, players: null, playersById: new Map(), games: new Map(), fulls: new Map(), roundInfo: [],
+      currentRound: null, holdouts: [], staleResults: [], prediction: null, tournamentEnd: null, errors: [], pool: null, notes: [] };
+    const check = () => { if (isCancelled()) throw new Cancelled(); };
+    const addGame = g => attachGame(M, g);
+    await cacheReady();
+
+    const phase = { step: 1, steps: 6, msg: '', phaseDone: 0, phaseTotal: 0, frac: 0, indeterminate: true, workDone: 0, workTotal: 2 };
+    let peakFrac = 0, planReady = false;
+    function report(step, msg, phaseDone, phaseTotal) {
+      if (step != null) phase.step = step;
+      if (msg != null) phase.msg = msg;
+      if (phaseDone != null) phase.phaseDone = phaseDone;
+      if (phaseTotal != null) phase.phaseTotal = phaseTotal;
+      phase.indeterminate = !planReady;
+      if (planReady) {
+        const raw = phase.workTotal ? phase.workDone / phase.workTotal : 0;
+        peakFrac = Math.max(peakFrac, Math.min(0.99, raw));
+        phase.frac = peakFrac;
+      } else phase.frac = 0;
+      progress(phase.msg, phase);
+    }
+    function addWork(n) { if (n) phase.workTotal += n; }
+    function bump(n) { phase.workDone += (n == null ? 1 : n); report(); }
+
+    report(1, 'loading tournament', 0, 1);
+    M.t = await getTournament(tid, { priority: 0, ...C }); check();
+    bump(1); report(1, 'loading tournament', 1, 1);
+    emit('tournament', M);
+    report(2, 'loading round tables', 0, 1);
+    M.rounds = await getRounds(tid, { priority: 0, ...C }); check();
+    // drop empty trailing rounds (OGS UI does the same: "server bugs that can create empty last rounds")
+    while (M.rounds.length && !M.rounds[M.rounds.length - 1].m.length) M.rounds.pop();
+    bump(1); report(2, 'loading round tables', 1, 1);
+    emit('rounds', M);
+
+    // Pull any games already cached in this browser so a repeat visit can show stats immediately.
+    // Shared-server games are pulled after the first view is ready (startServerSync) so a large
+    // cache does not delay standings and the round estimate.
+    const allGids = [];
+    M.rounds.forEach(r => r.m.forEach(m => allGids.push(m[3])));
+    if (allGids.length) {
+      report(2, 'loading games already cached in this browser', 0, 1);
+      const cached = await cacheGetMany(allGids.map(id => 'g:' + id));
+      cached.forEach(addGame);
+      const inv0 = gameInventory(M);
+      if (inv0.have) report(2, `${inv0.have} of ${inv0.total} games already cached`, 1, 1);
+    }
+
+    // count remaining work so the progress bar can use real item weights
+    const unfinished = [];
+    M.rounds.forEach(r => r.m.forEach(m => { if (!parseResult(m[2])) unfinished.push({ round: r.n, black: m[0], white: m[1], gid: m[3] }); }));
+    const pids = [...new Set(unfinished.flatMap(u => [u.black, u.white]))];
+    const nRoundGames = M.rounds.filter(r => r.m.length).length;
+    let nFinished = 0;
+    M.rounds.forEach(r => r.m.forEach(m => { if (parseResult(m[2])) nFinished++; }));
+    const sampleN = Math.min(sampleSize, nFinished);
+    addWork(nRoundGames + pids.length + sampleN + 1 + 1); // finish + first players page
+    planReady = true;
+
+    // players (paged, 100 per page max) — runs alongside prediction work
+    const playersPromise = (async () => {
+      const first = await getPlayersPage(tid, 1, { priority: 2, ...C });
+      const pages = Math.ceil((first.count || 0) / 100);
+      addWork(Math.max(0, pages - 1));
+      bump(1);
+      const rest = [];
+      for (let p = 2; p <= pages; p++) rest.push(getPlayersPage(tid, p, { priority: 2, ...C }).then(x => { bump(1); return x; }));
+      const all = [first, ...(await Promise.all(rest))];
+      M.players = all.flatMap(p => p.results);
+      for (const p of M.players) M.playersById.set(p.id, p);
+      emit('players', M);
+    })().catch(e => { if (!e.cancelled) { M.errors.push('Players: ' + e.message); emit('players', M); } });
+
+    // round start dates: one game per round (all games of a round are created together — verified)
+    report(3, nRoundGames ? `loading start dates for ${nRoundGames} rounds` : 'loading round start dates', 0, nRoundGames);
+    let rd = 0;
+    const roundFirst = await Promise.all(M.rounds.map(r => r.m.length ? getGame(r.m[0][3], { priority: 1, ...C }).then(g => {
+      rd++; bump(1); report(3, `loading start dates for ${nRoundGames} rounds`, rd, nRoundGames); return g;
+    }).catch(e => { rd++; bump(1); if (e.cancelled) return Promise.reject(e); return null; }) : null));
+    check();
+    roundFirst.forEach(addGame);
+    M.roundInfo = M.rounds.map((r, i) => {
+      const g = roundFirst[i];
+      let finished = 0, ties = 0;
+      for (const m of r.m) { const p = parseResult(m[2]); if (p) finished++; if (p === 'T') ties++; }
+      return { n: r.n, start: g ? g.started : (i === 0 ? M.t.started : null), matches: r.m.length, finished, ties, byes: r.byes.length };
+    });
+    M.roundInfo.forEach((ri, i) => {
+      const nxt = M.roundInfo[i + 1];
+      ri.end = nxt ? nxt.start : (M.t.ended && ri.finished === ri.matches ? M.t.ended : null);
+      ri.duration = ri.end && ri.start ? ri.end - ri.start : null;
+    });
+    emit('roundinfo', M);
+
+    // current round + unfinished matches (unfinished / pids already counted after the round tables loaded)
+    M.currentRound = M.t.ended ? null : (M.t.activeRound || (M.rounds.length ? M.rounds[M.rounds.length - 1].n : null));
+    const sampleMatches = [];
+    if (!M.t.ended && unfinished.length) {
+      report(4, `loading clocks for ${unfinished.length} unfinished games`, 0, pids.length);
+      let doneP = 0;
+      await Promise.all(pids.map(pid => getFull(pid, tid, { priority: 1, ...C }).then(f => {
+        M.fulls.set(pid, f); f.games.forEach(addGame);
+        doneP++; bump(1); report(4, `loading clocks for ${unfinished.length} unfinished games`, doneP, pids.length);
+      }).catch(e => { doneP++; bump(1); if (e.cancelled) throw e; M.errors.push(`Player ${pid}: ${e.message}`); })));
+      check();
+      // games not in anyone's active list: probably finished but the round table isn't updated yet
+      const missing = unfinished.filter(u => !M.games.has(u.gid));
+      if (missing.length) {
+        addWork(missing.length);
+        let md = 0;
+        report(4, `loading ${missing.length} games not in a live player list`, 0, missing.length);
+        await Promise.all(missing.map(u => getGame(u.gid, { priority: 1, ...C }).then(g => {
+          addGame(g); md++; bump(1); report(4, `loading ${missing.length} games not in a live player list`, md, missing.length);
+        }).catch(e => { md++; bump(1); if (e.cancelled) throw e; M.errors.push(`Game ${u.gid}: ${e.message}`); })));
+      }
+      check();
+      for (const u of unfinished) {
+        const g = M.games.get(u.gid);
+        if (!g) continue;
+        if (g.ended) { M.staleResults.push({ ...u, game: g }); continue; }
+        M.holdouts.push({ ...u, game: g });
+      }
+    }
+    // sample of finished games for pace + length distributions (current round first, then earlier rounds)
+    const finCur = [], finPrev = [];
+    M.rounds.forEach(r => r.m.forEach(m => { if (parseResult(m[2])) (r.n === M.currentRound ? finCur : finPrev).push({ round: r.n, gid: m[3] }); }));
+    // completed rounds are an unbiased record of how long games run; the current round's finished games are biased toward quick games
+    const curShare = finPrev.length ? Math.floor(sampleSize * 0.4) : sampleSize;
+    let s1 = pickSample(finCur, curShare, tid), s2 = pickSample(finPrev, sampleSize - s1.length, tid + 1);
+    if (s1.length + s2.length < sampleSize) s1 = pickSample(finCur, sampleSize - s2.length, tid);
+    sampleMatches.push(...s1, ...s2);
+    if (!unfinished.length) report(4, 'no unfinished games to check', 1, 1);
+    if (sampleMatches.length !== sampleN) addWork(sampleMatches.length - sampleN);
+    report(5, sampleMatches.length ? `loading a sample of ${sampleMatches.length} finished games` : 'no finished games to sample', 0, sampleMatches.length);
+    let sd = 0;
+    const sampleGames = (await Promise.all(sampleMatches.map(s => getGame(s.gid, { priority: 2, ...C }).then(g => {
+      sd++; bump(1); report(5, `loading a sample of ${sampleMatches.length} finished games`, sd, sampleMatches.length); return g;
+    }).catch(e => { sd++; bump(1); if (e.cancelled) throw e; return null; })))).filter(Boolean);
+    check();
+    sampleGames.forEach(addGame);
+    for (const g of roundFirst) if (g && g.ended && !sampleGames.includes(g)) sampleGames.push(g);
+    M.sampleIds = new Set(sampleGames.map(g => g.id));
+    const allFin = [...M.games.values()].filter(g => g.ended && g.moves);
+    M.pool = buildPool(allFin.length ? allFin : sampleGames);
+
+    // prediction
+    report(6, 'computing the prediction', 0, 1);
+    if (M.holdouts.length) {
+      for (const h of M.holdouts) h.cs = gameClockState(h.game, M.fulls, M.t, now);
+      M.prediction = (ASSUME.model === 'analog' ? predictAnalog : predict)({ holdouts: M.holdouts, pool: M.pool, now, seed: tid });
+      const cur = M.roundInfo.find(r => r.n === M.currentRound);
+      const past = M.roundInfo.filter(r => r.duration != null).map(r => r.duration);
+      if (cur && cur.start) past.push(M.prediction.p50 - cur.start); // the current round's simulated length counts as one more example
+      const numRounds = M.t.type === 'roundrobin' ? 1 : num(M.t.settings.num_rounds);
+      M.tournamentEnd = predictTournamentEnd({ roundEnds: M.prediction.roundEnds, remainingRounds: numRounds != null && M.currentRound != null ? Math.max(0, numRounds - M.currentRound) : null,
+        pastDurations: past, currentRoundStart: cur ? cur.start : now });
+    }
+    emit('prediction', M);
+    report(6, 'finishing the player list', 0, 1);
+    await playersPromise;
+    check();
+    bump(1);
+    report(6, 'Done.', 1, 1);
+    emit('done', M);
+    return M;
+  }
+  function buildPool(games) {
+    // annulled games are kept: they still ended at a real time, and that is what matters for when a round ends
+    const fin = games.filter(g => g.ended && g.moves);
+    const series = fin.filter(g => g.started && g.ended > g.started).map(g => {
+      const cum = new Float64Array(g.moves.length + 1);
+      for (let i = 0; i < g.moves.length; i++) cum[i + 1] = cum[i] + Math.max(0, g.moves[i][2] || 0);
+      return { id: g.id, T: g.moves.length, cum, dur: Math.max(g.ended - g.started, cum[g.moves.length]) };
+    });
+    return { moveTimes: fin.flatMap(g => g.moves.map(m => m[2]).filter(t => t > 0)), totals: fin.map(g => g.moves.length), games: fin.length,
+      durations: fin.map(g => g.ended - g.started).filter(d => d > 0), series };
+  }
+
+  /* winner of a fetched game */
+  function gameWinner(g) {
+    if (!g.ended || g.annulled) return null;
+    if (g.blackLost && !g.whiteLost) return 'white';
+    if (g.whiteLost && !g.blackLost) return 'black';
+    return 'tie';
+  }
+
+  /* ---------- go board replay for thumbnails ---------- */
+  function boardPosition(g, upto) {
+    const W = g.width || 19, H = g.height || 19;
+    const b = new Int8Array(W * H);
+    const dec = s => { const out = []; for (let i = 0; i + 1 < (s || '').length; i += 2) out.push([s.charCodeAt(i) - 97, s.charCodeAt(i + 1) - 97]); return out; };
+    if (g.initial) { dec(g.initial.black).forEach(([x, y]) => { if (x >= 0 && y >= 0 && x < W && y < H) b[y * W + x] = 1; }); dec(g.initial.white).forEach(([x, y]) => { if (x >= 0 && y >= 0 && x < W && y < H) b[y * W + x] = 2; }); }
+    const nb = i => { const x = i % W, y = (i / W) | 0, r = []; if (x > 0) r.push(i - 1); if (x < W - 1) r.push(i + 1); if (y > 0) r.push(i - W); if (y < H - 1) r.push(i + W); return r; };
+    function group(i) { const c = b[i], seen = new Set([i]), st = [i]; let libs = 0; const libSet = new Set();
+      while (st.length) { const j = st.pop(); for (const k of nb(j)) { if (b[k] === 0) libSet.add(k); else if (b[k] === c && !seen.has(k)) { seen.add(k); st.push(k); } } }
+      libs = libSet.size; return { stones: seen, libs }; }
+    const hcFree = g.handicap > 1 && (!g.initial || !g.initial.black);
+    let color = g.initialPlayer === 'white' ? 2 : 1, last = null;
+    const n = upto == null ? g.moves.length : Math.min(upto, g.moves.length);
+    for (let i = 0; i < n; i++) {
+      const [x, y] = g.moves[i];
+      if (x >= 0 && y >= 0 && x < W && y < H) {
+        const idx = y * W + x; b[idx] = color; last = idx;
+        const opp = color === 1 ? 2 : 1;
+        for (const k of nb(idx)) if (b[k] === opp) { const gr = group(k); if (gr.libs === 0) gr.stones.forEach(s => { b[s] = 0; }); }
+        const self = group(idx); if (self.libs === 0) self.stones.forEach(s => { b[s] = 0; });
+      }
+      if (!(hcFree && i < g.handicap - 1)) color = color === 1 ? 2 : 1;
+    }
+    return { W, H, b, last };
+  }
+
+  return { esc, num, intId, rankLabel, ratingToRank, rankFromRatings, fmtDur, fmtDate, fmtInt, quantile, median, parseResult, analyze, getGame, getFull,
+    stats, listeners, dropQueued, gameWinner, boardPosition, activeBetween, wallForActive, gameClockState, predict, predictAnalog, buildPool, vacPolicy, ASSUME, BACKTEST, DAY, YEAR, HOUR, Cancelled,
+    configure, configureFromPage, detectServer, pageDirUrl, resourceUrl, cacheReady, cacheGet, cacheSet, cacheGetMany, cacheStats, cacheClear, pickEvictions,
+    startFill, startServerSync, refreshPrediction, attachGame, gameInventory, slimGame };
+})();
+if (typeof module !== 'undefined') module.exports = OGS;

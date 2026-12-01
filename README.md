@@ -1,0 +1,119 @@
+# OGS tournament stats
+
+A page that loads an [Online-Go.com](https://online-go.com) correspondence tournament, shows standings, highlights and trophies, and estimates when the next round will start.
+
+A small Node service in a container serves the page and keeps a shared cache on the NAS. A tournament is fetched only when someone asks for it — nothing is re-crawled on a timer. Once a request starts, the server keeps loading every game even if that person leaves, so the next visitor gets the cached data immediately.
+
+This repo is set up so you push to GitHub, an Action publishes a container image, and the Synology NAS pulls that image. The intended public URL is `http://wardenfam.com/ogs-stats/`.
+
+If the container is not running (or you open a built HTML file directly in a browser), the page still works. It talks to OGS itself and remembers finished games in that browser.
+
+## First-time setup
+
+### 1. Put this on GitHub
+
+1. On GitHub, create a new **public** repository named `ogs-tournament-stats` (any name is fine; the image will follow the repo name).
+2. From this folder on your computer:
+
+   ```
+   git remote add origin https://github.com/YOUR_GITHUB_USERNAME/ogs-tournament-stats.git
+   git branch -M main
+   git push -u origin main
+   ```
+
+3. Open the repo’s **Actions** tab and wait until **Publish image** finishes.
+4. Open **Packages**, select `ogs-tournament-stats`, then **Package settings**. Set the package visibility to **Public**. The first image is often private even when the repo is public; Watchtower and the NAS cannot pull a private package without a login.
+
+The published image is `ghcr.io/YOUR_GITHUB_USERNAME/ogs-tournament-stats:latest` (plus a `sha-…` tag for the commit). Use lowercase in the name.
+
+### 2. Start the container on the NAS
+
+1. SSH in, or use File Station, and create the cache folder (once):
+
+   `/volume1/docker/ogs-tournament-stats/data`
+
+   If your share is not `/volume1`, change both this folder and the volume path in the compose file.
+
+2. Copy `docker-compose.yml` from this repo. Replace `YOUR_GITHUB_USERNAME` with your GitHub username or organization, in lowercase.
+
+3. In **Container Manager** → **Project** → **Create**, point at the folder that contains that compose file, and start it.
+
+4. The app listens on `127.0.0.1:8787` (localhost only). Apache on the same NAS will reach it. To try it without Apache, temporarily change the ports line to `"8787:8787"` and open `http://<nas>:8787/`.
+
+### 3. Serve it at `/ogs-stats/` on port 80
+
+DSM’s built-in reverse proxy (Control Panel → Login Portal → Advanced) matches a **hostname and port**, not a URL path. It cannot put this app at `http://wardenfam.com/ogs-stats/`. Path-based routing has to go through **Web Station’s Apache**.
+
+A ready-to-use snippet is in `deploy/ogs-stats.apache.conf`. It:
+
+- redirects `/ogs-stats` to `/ogs-stats/` (the trailing slash matters)
+- proxies `/ogs-stats/` to `http://127.0.0.1:8787/`, stripping the prefix
+- turns off request buffering and raises the proxy timeout so the live-progress stream is not cut off
+
+**Where to put that file is something you should confirm on the NAS.** I do not have access to your DS918 or your exact DSM / Web Station version, so the following is what Synology Apache 2.4 setups commonly use, not a guaranteed path for every DSM 7.2 install.
+
+Typical layout (reported for Synology Apache 2.4):
+
+- Main config: `/usr/local/etc/apache24/conf/httpd24.conf` (often a symlink into `/var/packages/Apache2.4/…`). It usually ends with `IncludeOptional sites-enabled/*.conf`.
+- Custom files that survive Web Station edits: `/usr/local/etc/apache24/sites-enabled/`. Add a **new** file there, for example `ogs-stats.conf`. Do **not** edit `httpd-vhost.conf` or `webstation-default.conf`; Web Station rewrites those.
+
+I have **not** verified the older-looking path `/usr/local/etc/httpd/conf/extra` on current Synology Apache 2.4; the package name and folder I found in public write-ups is `apache24`.
+
+On many DSM systems nginx listens on port 80 and hands Apache-backed Web Station sites to Apache on a local port. In that layout this Apache snippet still applies, as long as requests for `wardenfam.com` reach Apache. If `/ogs-stats/` never hits Apache, the snippet will have no effect.
+
+Checks, over SSH (adjust if your paths differ):
+
+```
+# Does Apache include sites-enabled?
+grep -n IncludeOptional /usr/local/etc/apache24/conf/httpd24.conf
+
+# Are the proxy modules already loaded?
+grep -n proxy_ /usr/local/etc/apache24/conf/httpd24.conf
+# and/or, if your Apache binary is on the PATH:
+sudo apachectl -M 2>/dev/null | grep proxy
+
+# After installing the snippet and restarting Apache:
+curl -sI http://127.0.0.1/ogs-stats
+curl -s http://127.0.0.1/ogs-stats/api/health
+```
+
+The first should redirect to `/ogs-stats/`. The second should return JSON with `"ok": true`.
+
+If Apache will not start after you add the file, the `LoadModule` lines in the snippet may disagree with your NAS (wrong path, or the module is already loaded in a way that conflicts). Comment those lines out and rely on whatever `httpd24.conf` already loads, or load only `proxy_http_module` if `proxy_module` is present and `proxy_http_module` is not. A 2021 snapshot of Synology’s `httpd24.conf` loaded `mod_proxy` and `mod_proxy_fcgi` but the excerpt did not show `mod_proxy_http`; you need `mod_proxy_http` for this proxy.
+
+Restart Apache from Package Center (Apache HTTP Server 2.4 → Stop / Run), or try one of these — the exact service name varies by DSM version, so treat them as things to try, not as a known fact for your box:
+
+```
+sudo synoservice --restart pkgctl-Apache2.4
+sudo synosystemctl restart pkg-apache24
+```
+
+Then open `http://wardenfam.com/ogs-stats/`.
+
+## Updates
+
+Push to `main`. GitHub Actions builds a new `:latest` image. If you left the optional Watchtower service in the compose file, it checks every five minutes and updates only this container (the enable label). To update by hand: in Container Manager, pull the `:latest` image and restart the project.
+
+The `data` volume is left alone, so the cache is kept.
+
+## Changing the cache size
+
+The default ceiling is 10 GB. In `docker-compose.yml`, set `CACHE_CAP_GB` and recreate the project. `CACHE_CAP_BYTES` wins if both are set.
+
+## Local development
+
+You do not need Docker. With Node 20 or later:
+
+```
+./build.sh
+DATA_DIR=./data PORT=8787 CACHE_CAP_GB=10 node server/server.js
+```
+
+Then open `http://127.0.0.1:8787/`. `./build.sh` still assembles `ogs-tournament-stats.html` from `src/` for local use; that file is not committed. The container image runs the same build during `docker build`.
+
+## What the cache will and will not do
+
+- It only fetches a tournament when someone asks for that tournament.
+- It only proxies the OGS API paths this page needs. Other paths are rejected.
+- A full load of a very large tournament (around 10,000 games) can take on the order of a couple of hours the first time, because the service is careful with OGS rate limits. After that, visits are fast.
+- If you stop the container, an unfinished crawl is saved and resumes when it starts again.

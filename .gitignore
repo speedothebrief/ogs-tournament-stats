@@ -1,0 +1,12 @@
+# Local cache and test output
+data/
+scratch/
+
+# Build products (the image and ./build.sh produce these)
+ogs-tournament-stats.html
+src/3_ui.js
+node_modules/
+
+# Packaging and screenshots — not part of the source repo
+*.zip
+*.png
