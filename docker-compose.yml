@@ -1,8 +1,8 @@
-# Replace YOUR_GITHUB_USERNAME with your GitHub username or organization, in lowercase.
+# Image owner is speedothebrief (GitHub username, lowercase). Change it if the repo moves.
 # Example: ghcr.io/janedoe/ogs-tournament-stats:latest
 services:
   ogs-tournament-stats:
-    image: ghcr.io/YOUR_GITHUB_USERNAME/ogs-tournament-stats:latest
+    image: ghcr.io/speedothebrief/ogs-tournament-stats:latest
     container_name: ogs-tournament-stats
     restart: unless-stopped
     ports:
