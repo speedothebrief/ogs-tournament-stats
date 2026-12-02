@@ -38,13 +38,29 @@
     const cc = String(playerCountry(id) || '').toLowerCase();
     return COUNTRY_TZ[cc] || null;
   }
-  function localParts(ms, tz) {
-    try {
-      const parts = new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', hourCycle: 'h23', weekday: 'short' }).formatToParts(new Date(ms));
-      const hour = Number((parts.find(p => p.type === 'hour') || {}).value);
-      const wd = ((parts.find(p => p.type === 'weekday') || {}).value || '').slice(0, 3);
-      return { hour, weekend: wd === 'Sat' || wd === 'Sun' };
-    } catch (e) { return null; }
+  /* Per-game move statistics for the trophies. A finished game never changes, so each game's moves are scanned
+     once and remembered; rendering the trophies again as more games stream in only adds up the remembered numbers. */
+  const MOVE_STATS = new WeakMap();
+  function gameMoveStats(g, tzb, tzw) {
+    const c = MOVE_STATS.get(g);
+    if (c && c.tzb === tzb && c.tzw === tzw) return c;
+    const mb = { n: 0, t: 0 }, mw = { n: 0, t: 0 }, owlN = new Map(), weekN = new Map();
+    forEachMove(g, mv => {
+      const bucket = mv.color === 'black' ? mb : mw;
+      if (mv.dur > 0) { bucket.n++; bucket.t += mv.dur; }
+      const id = mv.player && mv.player.id;
+      const tz = mv.color === 'black' ? tzb : tzw;
+      if (tz) {
+        const lp = OGS.localParts(mv.t, tz);
+        if (lp && lp.hour >= 0 && lp.hour < 5) owlN.set(id, (owlN.get(id) || 0) + 1);
+      }
+      const wdz = tz || 'UTC';
+      const lpw = OGS.localParts(mv.t, wdz);
+      if (lpw && lpw.weekend) { const w = weekN.get(id); if (w) w.n++; else weekN.set(id, { n: 1, tz: wdz }); }
+    });
+    const out = { tzb, tzw, mb, mw, owlN, weekN };
+    MOVE_STATS.set(g, out);
+    return out;
   }
   function topBy(map, n, dir) {
     return [...map.values()].sort((a, b) => dir * (a.value - b.value)).slice(0, n);
@@ -70,21 +86,10 @@
     const avg = new Map(), owl = new Map(), week = new Map(), marathon = new Map();
     const upset = new Map(), slayer = new Map(), photo = new Map(), slide = new Map();
     for (const g of fin) {
-      const mb = { n: 0, t: 0 }, mw = { n: 0, t: 0 };
       const tzb = tzFor(g.black.id), tzw = tzFor(g.white.id);
-      forEachMove(g, mv => {
-        const bucket = mv.color === 'black' ? mb : mw;
-        if (mv.dur > 0) { bucket.n++; bucket.t += mv.dur; }
-        const id = mv.player && mv.player.id;
-        const tz = mv.color === 'black' ? tzb : tzw;
-        if (tz) {
-          const lp = localParts(mv.t, tz);
-          if (lp && lp.hour >= 0 && lp.hour < 5) bumpAdd(owl, id, 1, { gid: g.id });
-        }
-        const wdz = tz || 'UTC';
-        const lpw = localParts(mv.t, wdz);
-        if (lpw && lpw.weekend) bumpAdd(week, id, 1, { gid: g.id, tz: wdz });
-      });
+      const { mb, mw, owlN, weekN } = gameMoveStats(g, tzb, tzw);
+      for (const [id, n] of owlN) bumpAdd(owl, id, n, { gid: g.id });
+      for (const [id, w] of weekN) bumpAdd(week, id, w.n, { gid: g.id, tz: w.tz });
       if (mb.n) { const e = avg.get(g.black.id) || { id: g.black.id, n: 0, t: 0 }; e.n += mb.n; e.t += mb.t; avg.set(g.black.id, e); }
       if (mw.n) { const e = avg.get(g.white.id) || { id: g.white.id, n: 0, t: 0 }; e.n += mw.n; e.t += mw.t; avg.set(g.white.id, e); }
       bumpMax(marathon, g.black.id, g.moves.length, { gid: g.id });

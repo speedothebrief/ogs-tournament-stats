@@ -2,6 +2,7 @@
 
 const http = require('http');
 const fs = require('fs');
+const zlib = require('zlib');
 const fsp = require('fs/promises');
 const path = require('path');
 const { createStore } = require('./store');
@@ -81,6 +82,20 @@ function send(res, status, body, headers) {
     'X-Content-Type-Options': 'nosniff'
   }, headers || {});
   const buf = Buffer.from(json);
+  // Big JSON (the /games pages are ~1 MB each, ~100 MB for a 16k-game tournament) is gzipped when the browser accepts it:
+  // it cuts the transfer ~8x and is done off the event loop.
+  const ae = res.req && res.req.headers && String(res.req.headers['accept-encoding'] || '');
+  if (buf.length > 16384 && ae && /\bgzip\b/.test(ae) && res.req.method !== 'HEAD') {
+    h['Content-Encoding'] = 'gzip';
+    h['Vary'] = 'Accept-Encoding';
+    zlib.gzip(buf, { level: 3 }, (err, z) => {
+      if (err || res.destroyed) { if (!res.headersSent && !res.destroyed) { delete h['Content-Encoding']; h['Content-Length'] = buf.length; res.writeHead(status, h); res.end(buf); } return; }
+      h['Content-Length'] = z.length;
+      res.writeHead(status, h);
+      res.end(z);
+    });
+    return;
+  }
   h['Content-Length'] = buf.length;
   res.writeHead(status, h);
   res.end(buf);

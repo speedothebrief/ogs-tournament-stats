@@ -344,6 +344,29 @@ const OGS = (function () {
   function idbReq(req) {
     return new Promise((resolve, reject) => { req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); });
   }
+  function txDone(tx) {
+    return new Promise((resolve, reject) => { tx.oncomplete = () => resolve(true); tx.onerror = () => reject(tx.error); tx.onabort = () => reject(tx.error || new Error('aborted')); });
+  }
+  /* The cache keeps a small in-memory index (key → at/exp/bytes) that is also stored in the 'meta' object store.
+     That way a write never has to read the whole cache back (it used to getAll() the entire store on every put,
+     which made filling a big tournament slower and slower), and reading a record does not rewrite it. */
+  const metaIdx = new Map();
+  const metaDirty = new Set();
+  let metaTimer = null, putsSinceSweep = 0;
+  function flushMeta() {
+    metaTimer = null;
+    if (!idb || !metaDirty.size) return;
+    const keys = [...metaDirty]; metaDirty.clear();
+    try {
+      const store = idb.transaction('meta', 'readwrite').objectStore('meta');
+      for (const k of keys) { const m = metaIdx.get(k); if (m) store.put(m); }
+    } catch (e) {}
+  }
+  function touchMeta(key) {
+    const m = metaIdx.get(key); if (!m) return;
+    m.at = Date.now(); metaDirty.add(key);
+    if (!metaTimer) metaTimer = setTimeout(flushMeta, 3000);
+  }
   function cacheReady() {
     if (idbOpen) return idbOpen;
     if (typeof indexedDB === 'undefined') {
@@ -352,47 +375,55 @@ const OGS = (function () {
       return idbOpen;
     }
     idbOpen = new Promise(resolve => {
+      let settled = false;
+      const fallback = () => { if (settled) return; settled = true; persistKind = sessionStore ? 'session' : 'memory'; idb = null; resolve(null); };
       try {
-        const req = indexedDB.open('ogsts-cache', 1);
-        req.onupgradeneeded = () => {
-          const db = req.result;
-          if (!db.objectStoreNames.contains('kv')) {
-            const os = db.createObjectStore('kv', { keyPath: 'key' });
-            os.createIndex('at', 'at');
+        const req = indexedDB.open('ogsts-cache', 2);
+        req.onupgradeneeded = ev => {
+          const db = req.result, tx = req.transaction;
+          let kvStore;
+          if (!db.objectStoreNames.contains('kv')) { kvStore = db.createObjectStore('kv', { keyPath: 'key' }); kvStore.createIndex('at', 'at'); }
+          else kvStore = tx.objectStore('kv');
+          if (!db.objectStoreNames.contains('meta')) {
+            const meta = db.createObjectStore('meta', { keyPath: 'key' });
+            if (ev.oldVersion >= 1) { // one-time: build the index from records written by the first version
+              const cur = kvStore.openCursor();
+              cur.onsuccess = () => { const c = cur.result; if (c) { const r = c.value; meta.put({ key: r.key, at: r.at || 0, exp: r.exp || 0, bytes: r.bytes || 0 }); c.continue(); } };
+            }
           }
         };
+        req.onblocked = () => { setTimeout(fallback, 1500); }; // an old tab still holds the v1 database
         req.onsuccess = async () => {
+          if (settled) { try { req.result.close(); } catch (e) {} return; }
           idb = req.result;
+          idb.onversionchange = () => { try { idb.close(); } catch (e) {} idb = null; };
           persistKind = 'idb';
           try {
-            const tx = idb.transaction('kv', 'readonly');
-            const all = await idbReq(tx.objectStore('kv').getAll());
-            persistBytes = 0;
-            const now = Date.now();
-            for (const rec of all || []) {
-              if (rec.exp && rec.exp < now) continue;
-              persistBytes += rec.bytes || 0;
-            }
+            const all = await idbReq(idb.transaction('meta', 'readonly').objectStore('meta').getAll());
+            metaIdx.clear(); persistBytes = 0;
+            for (const m of all || []) { metaIdx.set(m.key, m); persistBytes += m.bytes || 0; }
           } catch (e) { persistBytes = 0; }
+          settled = true;
           resolve(idb);
         };
-        req.onerror = () => { persistKind = sessionStore ? 'session' : 'memory'; idb = null; resolve(null); };
-      } catch (e) { persistKind = sessionStore ? 'session' : 'memory'; resolve(null); }
+        req.onerror = fallback;
+      } catch (e) { fallback(); }
     });
     return idbOpen;
+  }
+  function idbDrop(keys) { // in-memory bookkeeping for keys that were deleted from the stores
+    for (const k of keys) { const m = metaIdx.get(k); if (m) { persistBytes = Math.max(0, persistBytes - (m.bytes || 0)); metaIdx.delete(k); } metaDirty.delete(k); mem.delete(k); }
   }
   async function persistGet(key) {
     await cacheReady();
     if (idb) {
+      const meta = metaIdx.get(key);
+      if (!meta) return undefined; // known miss, no database read
       try {
+        if (meta.exp && meta.exp < Date.now()) { await persistDelete([key]); return undefined; }
         const rec = await idbReq(idb.transaction('kv', 'readonly').objectStore('kv').get(key));
-        if (!rec) return undefined;
-        if (rec.exp && rec.exp < Date.now()) {
-          try { idb.transaction('kv', 'readwrite').objectStore('kv').delete(key); persistBytes = Math.max(0, persistBytes - (rec.bytes || 0)); } catch (e) {}
-          return undefined;
-        }
-        rec.at = Date.now();
-        try { idb.transaction('kv', 'readwrite').objectStore('kv').put(rec); } catch (e) {}
+        if (!rec) { idbDrop([key]); return undefined; }
+        touchMeta(key); rec.at = Date.now();
         return rec;
       } catch (e) { return undefined; }
     }
@@ -404,13 +435,11 @@ const OGS = (function () {
     if (!keys.length) return out;
     if (idb) {
       try {
-        const tx = idb.transaction('kv', 'readonly');
-        const store = tx.objectStore('kv');
-        await Promise.all(keys.map(async k => {
-          try {
-            const rec = await idbReq(store.get(k));
-            if (rec && !(rec.exp && rec.exp < Date.now())) out.set(k, rec);
-          } catch (e) {}
+        const now = Date.now();
+        const want = keys.filter(k => { const m = metaIdx.get(k); return m && !(m.exp && m.exp < now); });
+        const store = idb.transaction('kv', 'readonly').objectStore('kv');
+        await Promise.all(want.map(async k => {
+          try { const rec = await idbReq(store.get(k)); if (rec) { out.set(k, rec); touchMeta(k); } } catch (e) {}
         }));
       } catch (e) {}
       return out;
@@ -423,17 +452,12 @@ const OGS = (function () {
     await cacheReady();
     if (idb) {
       try {
-        const tx = idb.transaction('kv', 'readwrite');
-        const store = tx.objectStore('kv');
-        for (const k of keys) {
-          try {
-            const rec = await idbReq(store.get(k));
-            store.delete(k);
-            if (rec) persistBytes = Math.max(0, persistBytes - (rec.bytes || 0));
-            mem.delete(k);
-          } catch (e) {}
-        }
+        const tx = idb.transaction(['kv', 'meta'], 'readwrite');
+        const kv = tx.objectStore('kv'), meta = tx.objectStore('meta');
+        for (const k of keys) { kv.delete(k); meta.delete(k); }
+        await txDone(tx);
       } catch (e) {}
+      idbDrop(keys);
       return;
     }
     if (sessionStore) keys.forEach(k => { try { sessionStore.removeItem(PREFIX + k); } catch (e) {} mem.delete(k); });
@@ -443,28 +467,33 @@ const OGS = (function () {
     rec.at = rec.at || Date.now();
     rec.bytes = recBytes(rec);
     if (idb) {
+      const write = async () => {
+        const meta = { key: rec.key, at: rec.at, exp: rec.exp || 0, bytes: rec.bytes };
+        const tx = idb.transaction(['kv', 'meta'], 'readwrite');
+        tx.objectStore('kv').put(rec); tx.objectStore('meta').put(meta);
+        await txDone(tx);
+        const old = metaIdx.get(rec.key);
+        if (old) persistBytes -= old.bytes || 0;
+        metaIdx.set(rec.key, meta); persistBytes += meta.bytes; metaDirty.delete(rec.key);
+      };
       try {
-        const tx0 = idb.transaction('kv', 'readonly');
-        const all = await idbReq(tx0.objectStore('kv').getAll());
-        const entries = (all || []).map(r => ({ key: r.key, at: r.at || 0, exp: r.exp || 0, bytes: r.bytes || 0 }));
-        let total = 0; entries.forEach(e => { total += e.bytes; });
-        persistBytes = total;
-        const evict = pickEvictions(entries, total, CFG.cacheCap, rec.bytes, rec.key);
-        if (evict.length) await persistDelete(evict);
-        const existing = entries.find(e => e.key === rec.key);
-        if (existing) persistBytes -= existing.bytes;
-        await idbReq(idb.transaction('kv', 'readwrite').objectStore('kv').put(rec));
-        persistBytes += rec.bytes;
+        // Only look at the index when it matters: over the cap, or every so often to sweep expired entries.
+        const old = metaIdx.get(rec.key);
+        const projected = persistBytes - (old ? old.bytes || 0 : 0) + rec.bytes;
+        if (projected > CFG.cacheCap || ++putsSinceSweep >= 500) {
+          putsSinceSweep = 0;
+          const evict = pickEvictions([...metaIdx.values()], persistBytes, CFG.cacheCap, rec.bytes, rec.key);
+          if (evict.length) await persistDelete(evict);
+        }
+        await write();
         return true;
       } catch (e) {
-        // Quota: evict half and retry once
+        // Quota: evict the oldest half and retry once
         try {
-          const all = await idbReq(idb.transaction('kv', 'readonly').objectStore('kv').getAll());
-          const entries = (all || []).map(r => ({ key: r.key, at: r.at || 0, exp: r.exp || 0, bytes: r.bytes || 0 }));
-          let total = 0; entries.forEach(e => { total += e.bytes; });
-          const evict = pickEvictions(entries, total, Math.min(CFG.cacheCap, total * 0.5), rec.bytes, rec.key);
+          const entries = [...metaIdx.values()];
+          const evict = pickEvictions(entries, persistBytes, Math.min(CFG.cacheCap, persistBytes * 0.5), rec.bytes, rec.key);
           await persistDelete(evict);
-          await idbReq(idb.transaction('kv', 'readwrite').objectStore('kv').put(rec));
+          await write();
           return true;
         } catch (e2) { return false; }
       }
@@ -504,15 +533,7 @@ const OGS = (function () {
   }
   async function cacheStats() {
     await cacheReady();
-    if (idb) {
-      try {
-        const all = await idbReq(idb.transaction('kv', 'readonly').objectStore('kv').getAll());
-        let bytes = 0, count = 0;
-        for (const rec of all || []) { bytes += rec.bytes || 0; count++; }
-        persistBytes = bytes;
-        return { bytes, count, cap: CFG.cacheCap, backend: persistKind };
-      } catch (e) {}
-    }
+    if (idb) return { bytes: persistBytes, count: metaIdx.size, cap: CFG.cacheCap, backend: persistKind };
     if (persistKind === 'session') {
       const { entries, total } = sessionMeta();
       return { bytes: total, count: entries.length, cap: CFG.cacheCap, backend: persistKind };
@@ -524,7 +545,12 @@ const OGS = (function () {
     mem.clear();
     await cacheReady();
     if (idb) {
-      try { await idbReq(idb.transaction('kv', 'readwrite').objectStore('kv').clear()); persistBytes = 0; } catch (e) {}
+      try {
+        const tx = idb.transaction(['kv', 'meta'], 'readwrite');
+        tx.objectStore('kv').clear(); tx.objectStore('meta').clear();
+        await txDone(tx);
+      } catch (e) {}
+      metaIdx.clear(); metaDirty.clear(); persistBytes = 0;
     }
     if (sessionStore) {
       const { entries } = sessionMeta();
@@ -804,8 +830,9 @@ const OGS = (function () {
     const G = holdouts.length;
     if (!G) return null;
     const prepared = holdouts.map(h => {
-      const g = h.game, m = g.moves.length;
-      const elapsedToLast = g.moves.reduce((s, x) => s + (x[2] > 0 ? x[2] : 0), 0);
+      // h.nMoves / h.elapsed are precomputed when the prediction runs in the worker (which has no game objects)
+      const g = h.game, m = h.nMoves != null ? h.nMoves : g.moves.length;
+      const elapsedToLast = h.elapsed != null ? h.elapsed : g.moves.reduce((s, x) => s + (x[2] > 0 ? x[2] : 0), 0);
       const paceG = m > 0 ? Math.max(1, elapsedToLast) / m : null;
       const idle = h.cs.idle;
       const elig = [];
@@ -842,7 +869,7 @@ const OGS = (function () {
     const sorted = Float64Array.from(roundEnds).sort();
     const games = prepared.map(p => {
       const e = Float64Array.from(p.ends).sort();
-      return { id: p.h.game.id, p10: quantile(e, 0.1), p50: quantile(e, 0.5), p90: quantile(e, 0.9), pLast: p.lastCount / sims, pStall: p.stallCount / sims, overrun: p.overrun, analogs: p.nb.length, h: p.h };
+      return { id: p.h.game ? p.h.game.id : p.h.id, p10: quantile(e, 0.1), p50: quantile(e, 0.5), p90: quantile(e, 0.9), pLast: p.lastCount / sims, pStall: p.stallCount / sims, overrun: p.overrun, analogs: p.nb.length, h: p.h };
     }).sort((a, b) => b.pLast - a.pLast || b.p50 - a.p50);
     const pt = Float64Array.from(pool.moveTimes || []).sort(), tt = Int32Array.from(pool.totals || []).sort();
     return { model: 'analog', sims, roundEnds: sorted, p05: quantile(sorted, 0.05), p95: quantile(sorted, 0.95), p10: quantile(sorted, 0.1), p25: quantile(sorted, 0.25), p50: quantile(sorted, 0.5), p75: quantile(sorted, 0.75), p90: quantile(sorted, 0.9), games,
@@ -894,17 +921,163 @@ const OGS = (function () {
     if (M.holdouts && M.holdouts.length) {
       for (const h of M.holdouts) h.cs = gameClockState(h.game, M.fulls, M.t, now);
       M.prediction = (ASSUME.model === 'analog' ? predictAnalog : predict)({ holdouts: M.holdouts, pool: M.pool, now, seed: M.tid });
-      const cur = M.roundInfo.find(r => r.n === M.currentRound);
-      const past = M.roundInfo.filter(r => r.duration != null).map(r => r.duration);
-      if (cur && cur.start && M.prediction) past.push(M.prediction.p50 - cur.start);
-      const numRounds = M.t.type === 'roundrobin' ? 1 : num(M.t.settings.num_rounds);
-      M.tournamentEnd = predictTournamentEnd({
-        roundEnds: M.prediction.roundEnds,
-        remainingRounds: numRounds != null && M.currentRound != null ? Math.max(0, numRounds - M.currentRound) : null,
-        pastDurations: past, currentRoundStart: cur ? cur.start : now
-      });
+      finishPrediction(M, now);
     }
     return M;
+  }
+  function finishPrediction(M, now) {
+    const cur = M.roundInfo.find(r => r.n === M.currentRound);
+    const past = M.roundInfo.filter(r => r.duration != null).map(r => r.duration);
+    if (cur && cur.start && M.prediction) past.push(M.prediction.p50 - cur.start);
+    const numRounds = M.t.type === 'roundrobin' ? 1 : num(M.t.settings.num_rounds);
+    M.tournamentEnd = predictTournamentEnd({
+      roundEnds: M.prediction.roundEnds,
+      remainingRounds: numRounds != null && M.currentRound != null ? Math.max(0, numRounds - M.currentRound) : null,
+      pastDurations: past, currentRoundStart: cur ? cur.start : now
+    });
+  }
+
+  /* ---------- off-thread prediction ----------
+     The analog prediction (sorting millions of move times, 1000 simulations per open game) is pure number crunching
+     on data that only grows, so it runs in a Web Worker built from a Blob (works from the single-file build and from
+     file://). The worker keeps each finished game's cumulative-time series (sent once, transferred, never again); each
+     request sends only the ids in M.games order (the order matters: it decides tie-breaks and the seeded picks, so the
+     answer is identical to the synchronous path), plus a small stub per open game. Where Workers are missing, blocked
+     (CSP) or broken, the same code runs on the main thread. Requests are coalesced (at most one running and one
+     waiting) and the callers throttle by new games and by elapsed time. */
+  const nowMs = () => (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now());
+  function predictWorkerMain() { // runs INSIDE the worker: predictAnalog, quantile, mulberry32 and ASSUME are prepended to it
+    const store = new Map();
+    onmessage = e => {
+      const m = e.data;
+      try {
+        if (m.op === 'reset') store.clear();
+        else if (m.op === 'add') for (const it of m.items) store.set(it.id, it);
+        else if (m.op === 'predict') {
+          Object.assign(ASSUME, m.assume);
+          const series = [], mts = [], totals = [];
+          let nmt = 0;
+          for (const id of m.order) {
+            const it = store.get(id); if (!it) continue;
+            totals.push(it.T); if (it.mt.length) { mts.push(it.mt); nmt += it.mt.length; }
+            if (it.cum) series.push(it);
+          }
+          const moveTimes = new Float64Array(nmt);
+          let o = 0; for (const a of mts) { moveTimes.set(a, o); o += a.length; }
+          const t0 = Date.now();
+          const r = predictAnalog({ holdouts: m.holdouts.map((h, i) => Object.assign({ hi: i }, h)), pool: { series, moveTimes, totals }, now: m.now, seed: m.seed });
+          for (const g of r.games) { g.hi = g.h.hi; delete g.h; }
+          postMessage({ rid: m.rid, result: r, ms: Date.now() - t0 }, [r.roundEnds.buffer]);
+        }
+      } catch (err) { postMessage({ rid: m.rid, error: String(err && err.message || err) }); }
+    };
+  }
+  const PRED = { worker: null, failed: false, sent: new Map(), lastM: null, waiters: new Map(), rid: 0, want: null, running: null,
+    lastCost: 0, lastEndAt: -1e9, stats: { runs: 0, worker: 0, sync: 0, maxMainMs: 0, totalMainMs: 0, totalWorkerMs: 0 } };
+  function predWorkerSource() {
+    return ['var ASSUME = {};', quantile, mulberry32, predictAnalog].map(f => typeof f === 'string' ? f : f.toString()).join('\n') + '\n(' + predictWorkerMain.toString() + ')();';
+  }
+  function predWorker() {
+    if (PRED.worker) return PRED.worker;
+    if (PRED.failed || typeof Worker === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined' || !URL.createObjectURL) return null;
+    try {
+      const url = URL.createObjectURL(new Blob([predWorkerSource()], { type: 'text/javascript' }));
+      const w = new Worker(url);
+      URL.revokeObjectURL(url);
+      w.onmessage = e => {
+        const m = e.data, wt = PRED.waiters.get(m.rid);
+        if (!wt) return;
+        PRED.waiters.delete(m.rid);
+        if (m.error) wt.reject(new Error(m.error)); else wt.resolve(m);
+      };
+      w.onerror = e => {
+        PRED.failed = true; PRED.worker = null;
+        try { w.terminate(); } catch (x) {}
+        for (const wt of PRED.waiters.values()) wt.reject(new Error('worker failed'));
+        PRED.waiters.clear();
+      };
+      PRED.worker = w;
+    } catch (e) { PRED.failed = true; PRED.worker = null; }
+    return PRED.worker;
+  }
+  function predItem(g) {
+    const mv = g.moves, T = mv.length;
+    let n = 0; for (let i = 0; i < T; i++) if (mv[i][2] > 0) n++;
+    const mt = new Float64Array(n);
+    let k = 0; for (let i = 0; i < T; i++) if (mv[i][2] > 0) mt[k++] = mv[i][2];
+    const it = { id: g.id, T, mt, cum: null, dur: 0 };
+    if (g.started && g.ended > g.started) { const s = seriesOf(g); it.cum = s.cum; it.dur = s.dur; }
+    return it;
+  }
+  const tick = () => new Promise(r => setTimeout(r, 0));
+  async function predictOnWorker(M, now, w) {
+    if (PRED.lastM !== M) { w.postMessage({ op: 'reset' }); PRED.sent.clear(); PRED.lastM = M; }
+    const fin = [];
+    for (const g of M.games.values()) if (g.ended && g.moves) fin.push(g);
+    let items = [], bufs = [], t0 = nowMs(), main = 0;
+    const flush = () => { if (items.length) { w.postMessage({ op: 'add', items }, bufs); items = []; bufs = []; } };
+    for (const g of fin) {
+      if (PRED.sent.get(g.id) === g) continue;
+      const it = predItem(g); PRED.sent.set(g.id, g);
+      items.push(it); bufs.push(it.mt.buffer); if (it.cum) bufs.push(it.cum.buffer);
+      if (items.length >= 400) flush();
+      if (nowMs() - t0 > 25) { flush(); main += nowMs() - t0; await tick(); t0 = nowMs(); }
+    }
+    flush();
+    const hs = M.holdouts;
+    for (const h of hs) h.cs = gameClockState(h.game, M.fulls, M.t, now);
+    const stubs = hs.map(h => ({ id: h.game.id, nMoves: h.game.moves.length, elapsed: h.game.moves.reduce((s, x) => s + (x[2] > 0 ? x[2] : 0), 0), cs: { idle: h.cs.idle, stall: h.cs.stall } }));
+    const rid = ++PRED.rid;
+    const reply = new Promise((resolve, reject) => PRED.waiters.set(rid, { resolve, reject }));
+    w.postMessage({ op: 'predict', rid, order: fin.map(g => g.id), holdouts: stubs, now, seed: M.tid,
+      assume: { sims: ASSUME.sims, kMin: ASSUME.kMin, kFrac: ASSUME.kFrac, paceScale: ASSUME.paceScale } });
+    main += nowMs() - t0;
+    const m = await reply;
+    t0 = nowMs();
+    const r = m.result;
+    for (const g of r.games) { g.h = hs[g.hi]; delete g.hi; }
+    M.now = now;
+    M.pool = { games: fin.length, series: [], moveTimes: [], totals: [], inWorker: true };
+    M.prediction = r;
+    finishPrediction(M, now);
+    main += nowMs() - t0;
+    PRED.stats.worker++; PRED.stats.totalWorkerMs += m.ms || 0;
+    return main;
+  }
+  async function predictRun(M, now) {
+    const t0 = nowMs();
+    let main = null;
+    const w = ASSUME.model === 'analog' && M.holdouts && M.holdouts.length ? predWorker() : null;
+    if (w) {
+      try { main = await predictOnWorker(M, now, w); } catch (e) { main = null; if (e && /worker failed/.test(e.message)) PRED.failed = true; }
+    }
+    if (main == null) { refreshPrediction(M, now); main = nowMs() - t0; PRED.stats.sync++; }
+    PRED.stats.runs++; PRED.stats.totalMainMs += main; PRED.stats.maxMainMs = Math.max(PRED.stats.maxMainMs, main);
+    PRED.lastCost = nowMs() - t0; PRED.lastEndAt = nowMs();
+  }
+  /* Recompute M.prediction and M.tournamentEnd. Resolves when the newest request has been applied. */
+  function refreshPredictionAsync(M, now) {
+    PRED.want = { M, now: now || Date.now() };
+    if (!PRED.running) {
+      PRED.running = (async () => {
+        try { while (PRED.want) { const q = PRED.want; PRED.want = null; try { await predictRun(q.M, q.now); } catch (e) {} } }
+        finally { PRED.running = null; }
+      })();
+    }
+    return PRED.running.then(() => M);
+  }
+  /* Called as games arrive: starts a refresh when 80 or more new games have come in AND enough time has passed
+     (8 s, or 6x the last refresh's wall time, whichever is longer). force = always refresh (end of a load). */
+  function predictionGate(M, now, onDone) {
+    let lastHave = 0;
+    return function (have, force) {
+      if (!force) {
+        if (have - lastHave < 80) return null;
+        if (nowMs() - PRED.lastEndAt < Math.max(8000, 6 * PRED.lastCost)) return null;
+      }
+      lastHave = have;
+      return refreshPredictionAsync(M, now()).then(() => { if (onDone) try { onDone(M); } catch (e) {} });
+    };
   }
   /* Background crawl of every game in a tournament the user asked for. Not started on a timer.
      When a same-origin cache is present, startServerSync joins (or starts) the shared server
@@ -917,7 +1090,8 @@ const OGS = (function () {
     if (!M || !M.tid) return { have: 0, total: 0, done: true, source: 'server' };
     const urls = serverUrls(M.tid);
     if (!urls) return startFill(M, opt);
-    let lastSeq = 0, lastPred = 0, es = null, pollTimer = null, stopped = false;
+    let lastSeq = 0, es = null, pollTimer = null, stopped = false;
+    const gate = predictionGate(M, now, opt.onPrediction);
     function report(extra) {
       const inv = gameInventory(M);
       const total = (extra && extra.total) || inv.total;
@@ -925,12 +1099,8 @@ const OGS = (function () {
       onFill({ have: inv.have, total, added: inv.have, done, source: 'server', state: extra && extra.state });
       return { have: inv.have, total, done, source: 'server' };
     }
-    function maybePredict(force) {
-      const inv = gameInventory(M);
-      if (force || inv.have - lastPred >= 80) {
-        lastPred = inv.have;
-        try { refreshPrediction(M, now()); } catch (e) {}
-      }
+    function maybePredict(force) { // returns a promise only when a refresh was started; await it when it must be finished
+      try { return gate(gameInventory(M).have, force); } catch (e) { return null; }
     }
     async function pullSince() {
       const r = await fetch(urls.games + '?since=' + lastSeq + '&limit=200');
@@ -970,7 +1140,7 @@ const OGS = (function () {
     try {
       await fetch(urls.status).catch(() => null);
       await catchUp();
-      maybePredict(true);
+      await maybePredict(true);
       let st = report();
       if (st.done || isCancelled()) { stopStream(); return st; }
 
@@ -982,7 +1152,7 @@ const OGS = (function () {
             if (r.ok) fromEvent = await r.json();
           }
           await catchUp();
-          maybePredict(fromEvent && fromEvent.state === 'done');
+          await maybePredict(fromEvent && fromEvent.state === 'done');
           const inv = gameInventory(M);
           const total = (fromEvent && fromEvent.total) || inv.total;
           const done = (fromEvent && fromEvent.state === 'done' && inv.have >= total) || (inv.have >= total && total > 0);
@@ -1014,7 +1184,7 @@ const OGS = (function () {
       if (isCancelled()) stopStream();
       else {
         await catchUp().catch(() => {});
-        maybePredict(true);
+        await maybePredict(true);
       }
       return report({ done: gameInventory(M).have >= gameInventory(M).total });
     } catch (e) {
@@ -1037,7 +1207,8 @@ const OGS = (function () {
     onFill({ have: inv.have, total: inv.total, added: 0, done: !missing.length });
     if (!missing.length || isCancelled()) return { ...inv, added: 0, done: true };
     const BATCH = 20;
-    let added = 0, lastPred = 0;
+    let added = 0;
+    const gate = predictionGate(M, now, opt.onPrediction);
     for (let i = 0; i < missing.length; i += BATCH) {
       if (isCancelled()) break;
       const slice = missing.slice(i, i + BATCH);
@@ -1050,14 +1221,11 @@ const OGS = (function () {
       for (const g of games) attachGame(M, g);
       added += slice.length;
       inv = gameInventory(M);
-      if (added - lastPred >= 80 || i + BATCH >= missing.length) {
-        lastPred = added;
-        try { refreshPrediction(M, now()); } catch (e) {}
-      }
+      try { gate(inv.have, false); } catch (e) {}
       onFill({ have: inv.have, total: inv.total, added, done: false });
     }
     if (!isCancelled()) {
-      try { refreshPrediction(M, now()); } catch (e) {}
+      try { await gate(inv.have, true); } catch (e) {}
     }
     inv = gameInventory(M);
     const done = inv.have >= inv.total || isCancelled();
@@ -1238,16 +1406,63 @@ const OGS = (function () {
     emit('done', M);
     return M;
   }
+  function seriesOf(g) {
+    const cum = new Float64Array(g.moves.length + 1);
+    for (let i = 0; i < g.moves.length; i++) cum[i + 1] = cum[i] + Math.max(0, g.moves[i][2] || 0);
+    return { id: g.id, T: g.moves.length, cum, dur: Math.max(g.ended - g.started, cum[g.moves.length]) };
+  }
   function buildPool(games) {
     // annulled games are kept: they still ended at a real time, and that is what matters for when a round ends
     const fin = games.filter(g => g.ended && g.moves);
-    const series = fin.filter(g => g.started && g.ended > g.started).map(g => {
-      const cum = new Float64Array(g.moves.length + 1);
-      for (let i = 0; i < g.moves.length; i++) cum[i + 1] = cum[i] + Math.max(0, g.moves[i][2] || 0);
-      return { id: g.id, T: g.moves.length, cum, dur: Math.max(g.ended - g.started, cum[g.moves.length]) };
-    });
+    const series = fin.filter(g => g.started && g.ended > g.started).map(seriesOf);
     return { moveTimes: fin.flatMap(g => g.moves.map(m => m[2]).filter(t => t > 0)), totals: fin.map(g => g.moves.length), games: fin.length,
       durations: fin.map(g => g.ended - g.started).filter(d => d > 0), series };
+  }
+
+  /* Local hour + weekend flag for a UTC time in an IANA time zone.
+     Building an Intl.DateTimeFormat is slow, and the trophies ask for this once or twice per move
+     (millions of times for a big tournament), so formatters are cached and, because a zone's UTC offset
+     only changes at a few instants a year, the offset is looked up once per (zone, day). A day that
+     contains an offset change goes through the exact formatter path. Results match the old per-call
+     formatter (checked in scratch/check-localparts.cjs). */
+  const TZ_FMT = new Map(), TZ_OFF_FMT = new Map(), TZ_DAY_OFF = new Map();
+  function tzPartsFormatter(tz) {
+    let f = TZ_FMT.get(tz);
+    if (!f) { f = new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', hourCycle: 'h23', weekday: 'short' }); TZ_FMT.set(tz, f); }
+    return f;
+  }
+  function tzOffsetMs(ms, tz) { // local minus UTC, in ms (whole seconds)
+    let f = TZ_OFF_FMT.get(tz);
+    if (!f) { f = new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' }); TZ_OFF_FMT.set(tz, f); }
+    const v = {};
+    for (const p of f.formatToParts(new Date(ms))) if (p.type !== 'literal') v[p.type] = Number(p.value);
+    return Date.UTC(v.year, v.month - 1, v.day, v.hour % 24, v.minute, v.second) - Math.floor(ms / 1000) * 1000;
+  }
+  function localParts(ms, tz) {
+    try {
+      if (!Number.isFinite(ms)) return null;
+      let off;
+      if (tz === 'UTC') off = 0;
+      else {
+        const day = Math.floor(ms / DAY), key = tz + '|' + day;
+        off = TZ_DAY_OFF.get(key);
+        if (off === undefined) {
+          const a = tzOffsetMs(day * DAY, tz), b = tzOffsetMs(day * DAY + DAY - 1, tz);
+          off = a === b ? a : null;
+          if (TZ_DAY_OFF.size > 200000) TZ_DAY_OFF.clear();
+          TZ_DAY_OFF.set(key, off);
+        }
+      }
+      if (off != null) {
+        const lt = ms + off;
+        const wd = ((Math.floor(lt / DAY) + 4) % 7 + 7) % 7; // 0 = Sunday (1970-01-01 was a Thursday)
+        return { hour: Math.floor((((lt % DAY) + DAY) % DAY) / HOUR), weekend: wd === 0 || wd === 6 };
+      }
+      const parts = tzPartsFormatter(tz).formatToParts(new Date(ms));
+      const hour = Number((parts.find(p => p.type === 'hour') || {}).value);
+      const wd = ((parts.find(p => p.type === 'weekday') || {}).value || '').slice(0, 3);
+      return { hour, weekend: wd === 'Sat' || wd === 'Sun' };
+    } catch (e) { return null; }
   }
 
   /* winner of a fetched game */
@@ -1287,6 +1502,6 @@ const OGS = (function () {
   return { esc, num, intId, rankLabel, ratingToRank, rankFromRatings, fmtDur, fmtDate, fmtInt, quantile, median, parseResult, analyze, getGame, getFull,
     stats, listeners, dropQueued, gameWinner, boardPosition, activeBetween, wallForActive, gameClockState, predict, predictAnalog, buildPool, vacPolicy, ASSUME, BACKTEST, DAY, YEAR, HOUR, Cancelled,
     configure, configureFromPage, detectServer, pageDirUrl, resourceUrl, cacheReady, cacheGet, cacheSet, cacheGetMany, cacheStats, cacheClear, pickEvictions,
-    startFill, startServerSync, refreshPrediction, attachGame, gameInventory, slimGame };
+    startFill, startServerSync, refreshPrediction, refreshPredictionAsync, predictionGate, predWorkerSource, predItem, predWorkerStats: () => ({ ...PRED.stats, lastCost: PRED.lastCost, worker: PRED.stats.worker, failed: PRED.failed }), attachGame, gameInventory, slimGame, localParts };
 })();
 if (typeof module !== 'undefined') module.exports = OGS;

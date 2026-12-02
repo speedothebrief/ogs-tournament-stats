@@ -96,7 +96,6 @@
     return null;
   }
   function setStatus(msg, cls) { const el = $('statusLine'); el.className = cls || ''; el.textContent = msg; }
-  let fillPaintAt = 0;
   function paintCache(st) {
     const el = $('cacheLine'); if (!el) return;
     if (!st || !st.total) { el.classList.add('hidden'); el.innerHTML = ''; return; }
@@ -114,23 +113,44 @@
       el.innerHTML = where + ` Trophies, highlights and the round estimate update as they arrive.<div class="cache-bar"><div style="width:${pct}%"></div></div>`;
     }
   }
+  /* While games stream in, the visuals and trophies are redrawn at most every max(1.5 s, 8x the last redraw's own cost),
+     coalesced, and each piece runs in its own task so the page stays responsive. The last update of a load is immediate. */
+  let heavyTimer = 0, heavyLast = 0, heavyCost = 0, heavyBusy = false, heavyAgain = 0;
+  function scheduleHeavy(gen, immediate) {
+    if (heavyBusy) { heavyAgain = Math.max(heavyAgain, immediate ? 2 : 1); return; }
+    if (heavyTimer) { if (!immediate) return; clearTimeout(heavyTimer); }
+    const wait = immediate ? 0 : Math.max(0, heavyLast + Math.max(1500, 8 * heavyCost) - Date.now());
+    heavyTimer = setTimeout(async () => {
+      heavyTimer = 0;
+      if (!isCur(gen) || !S.M) return;
+      heavyBusy = true; heavyAgain = 0;
+      const t0 = performance.now(); let own = 0;
+      const step = fn => { const t = performance.now(); try { fn(); } catch (e) { console.warn('Update:', e); } own += performance.now() - t; return new Promise(r => setTimeout(r, 0)); };
+      try {
+        if (S.M.prediction) await step(renderPrediction);
+        if (isCur(gen)) await step(renderVisuals);
+        if (isCur(gen)) await step(renderTrophies);
+      } finally { heavyBusy = false; heavyCost = own; heavyLast = Date.now(); }
+      if (heavyAgain && isCur(gen)) scheduleHeavy(gen, heavyAgain === 2);
+    }, wait);
+  }
   function startCacheFill(gen) {
     const M = S.M; if (!M || !isCur(gen)) return;
     const inv = OGS.gameInventory(M);
     paintCache({ have: inv.have, total: inv.total, done: inv.have >= inv.total });
     if (inv.have >= inv.total) return;
+    heavyLast = Date.now();
+    let lastFillSig = '';
     const opts = {
       isCancelled: () => !isCur(gen),
+      onPrediction: () => { if (isCur(gen)) scheduleHeavy(gen, false); },
       onFill: st => {
         if (!isCur(gen)) return;
         paintCache(st);
-        const t = Date.now();
-        if (st.done || t - fillPaintAt > 1000) {
-          fillPaintAt = t;
-          if (S.M && S.M.prediction) renderPrediction();
-          renderVisuals();
-          renderTrophies();
-        }
+        const sig = st.have + '/' + st.total + '/' + !!st.done; // the server pushes a progress event every few seconds even when nothing changed
+        if (sig === lastFillSig) return;
+        lastFillSig = sig;
+        scheduleHeavy(gen, !!st.done);
       }
     };
     const run = OGS.configure().statusEndpoint
