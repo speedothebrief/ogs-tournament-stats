@@ -11,8 +11,10 @@ bad() { say "FAIL  $*"; fail=1; }
 redir=$(curl -sS -o /dev/null -D - --max-time 10 "$BASE/ogs-stats" || true)
 code=$(printf '%s' "$redir" | awk 'BEGIN{c=0} /^HTTP/{c=$2} END{print c}')
 loc=$(printf '%s' "$redir" | awk 'tolower($1)=="location:"{print $2; exit}' | tr -d '\r')
-if [ "$code" = "301" ] && [ "$loc" = "/ogs-stats/" ]; then
-  ok "GET /ogs-stats → 301 Location: /ogs-stats/"
+# Apache 2.4 turns the relative target into an absolute URL, so accept either form.
+case "$loc" in */ogs-stats/) loc_ok=1 ;; *) loc_ok=0 ;; esac
+if [ "$code" = "301" ] && [ "$loc_ok" = "1" ]; then
+  ok "GET /ogs-stats → 301 Location: $loc"
 else
   bad "GET /ogs-stats expected 301 to /ogs-stats/ (got $code $loc)"
 fi
