@@ -5,7 +5,7 @@ FROM node:lts-alpine AS build
 WORKDIR /src
 COPY build.sh ./
 COPY src/ ./src/
-RUN chmod +x build.sh && ./build.sh
+RUN apk add --no-cache bash && bash build.sh
 
 # Runtime image: Node LTS, no extra npm packages.
 FROM node:lts-alpine
