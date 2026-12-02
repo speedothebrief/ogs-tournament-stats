@@ -115,6 +115,8 @@ DATA_DIR=./data PORT=8787 CACHE_CAP_GB=10 node server/server.js
 
 Open `http://127.0.0.1:8787/`.
 
+**Version indicator.** The footer shows `v<VERSION> · <short commit> · <build date>`, and `/api/health` returns `version`, `commit` and `built`. `build.sh` reads `VERSION`, takes the commit from `GIT_SHA` (the Docker build-arg, which the GitHub Actions workflow sets to `github.sha`) or `git rev-parse --short HEAD`, and falls back to `dev`. Bump the number in `VERSION` when you want a new one.
+
 ### 2. Docker, no path prefix
 
 ```

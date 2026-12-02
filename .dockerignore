@@ -11,3 +11,4 @@ node_modules
 server/node_modules
 ogs-tournament-stats.html
 src/3_ui.js
+version.json

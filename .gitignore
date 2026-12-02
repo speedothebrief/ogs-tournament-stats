@@ -5,6 +5,7 @@ scratch/
 # Build products (the image and ./build.sh produce these)
 ogs-tournament-stats.html
 src/3_ui.js
+version.json
 node_modules/
 
 # Packaging and screenshots — not part of the source repo

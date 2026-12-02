@@ -32,6 +32,13 @@ function guessStaticDir() {
 
 const HTML_NAME = 'ogs-tournament-stats.html';
 
+// Written by build.sh next to the HTML ({version, commit, built}); "unknown" when the server runs without a build.
+const BUILD = (() => {
+  const d = { version: 'unknown', commit: 'dev', built: null };
+  try { Object.assign(d, JSON.parse(fs.readFileSync(path.join(STATIC_DIR, 'version.json'), 'utf8'))); } catch (e) {}
+  return d;
+})();
+
 /* Optional mount prefix, e.g. /ogs-stats. The recommended Apache config
    strips the prefix (ProxyPass /ogs-stats/ http://127.0.0.1:8787/), so this
    stays empty. If a proxy forwards the full path, set BASE_PATH or send
@@ -223,7 +230,10 @@ function handleHealth(res) {
     cacheCap: st.cap,
     cacheBytes: st.bytes,
     cacheCount: st.count,
-    limiter: lim
+    limiter: lim,
+    version: BUILD.version,
+    commit: BUILD.commit,
+    built: BUILD.built
   });
 }
 
