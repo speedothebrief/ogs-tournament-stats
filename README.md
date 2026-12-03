@@ -108,6 +108,10 @@ Per tournament, open games, the tournament status, the round tables and the play
 - *Browser-only mode (no Node server).* The same rule runs on the browser's own cache (IndexedDB): a mark `x:<id>` is written when a full pass has loaded the open data, and within 24 hours the page reads records past their TTL instead of fetching (a missing record is still fetched). "Refresh now" needs one hour since the last refresh and clears the browser's copy of the tournament's open data before reloading. The window is `OGS.configure({ refreshMs, minForceMs })`.
 - *Tests.* `node tests/check-refresh.cjs` (mock OGS, injected clock, restart, env, HTTP endpoint) and `node tests/check-refresh-browser.cjs`.
 
+## Scrolling lists keep their place (v1.4.1)
+
+The cards are redrawn while games stream in (Next round, Rounds, Dashboard, Highlights, Trophies, Overview, the rank table), and a redraw replaces the card's HTML. Until 1.4.0 that sent every list inside it (the open-games list under Next round, a round's games, standings) back to the top within a second or two of scrolling. Each render function is now wrapped (`keepView` in `src/3f_ui.js`): it restores the scroll offsets of the `.scroll` panels in its card, open `<details>` and the focused field after drawing; a panel whose content changed on purpose (another player, round or filter) starts at the top. `node tests/check-scroll.mjs` (headless Chrome on a mock-OGS server) scrolls three lists, redraws, and asserts scrollTop is unchanged; with `--raw` it redraws without the fix and the same checks fail.
+
 ## Changing the cache size
 
 The default ceiling is 10 GB. In `docker-compose.yml`, set `CACHE_CAP_GB` and recreate the project. `CACHE_CAP_BYTES` wins if both are set.

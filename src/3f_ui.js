@@ -99,6 +99,49 @@
   $('loadBtn').addEventListener('click', load);
   $('cancelBtn').addEventListener('click', cancelLoad);
   $('tInput').addEventListener('keydown', e => { if (e.key === 'Enter') load(); });
+  /* ---------- keep the reader's place across redraws ----------
+     The cards are redrawn from scratch while games stream in (coalesced every 1.5 s or so), when the server pushes progress, and when ratings arrive.
+     Replacing a card's HTML throws away the scroll position of the lists inside it (the open-games list, the round's games, the standings, the rank
+     table), which sent the reader back to the top. Each render function below is wrapped: it records the scroll offsets of the .scroll panels
+     inside its card, the open/closed state of <details> and the focused field, runs, and puts them back. A panel is matched by its position and its
+     first header cell; when what the card shows has changed on purpose (another player, round, filter) the key differs and it starts at the top. */
+  function keepView(fn, rootId, keyFn) {
+    let lastKey = null;
+    return function () {
+      const root = document.getElementById(rootId);
+      const key = keyFn ? String(keyFn.apply(null, arguments)) : '';
+      if (!root || key !== lastKey) { lastKey = key; return fn.apply(this, arguments); }
+      const panels = [...(root.classList.contains('scroll') ? [root] : []), ...root.querySelectorAll('.scroll')];
+      const fp = e => { const th = e.querySelector('th'); return (th ? th.textContent : '') + '|' + e.scrollHeight; };
+      const saved = panels.filter(e => e.scrollTop || e.scrollLeft).map(e => ({ i: panels.indexOf(e), top: e.scrollTop, left: e.scrollLeft, head: (e.querySelector('th') || {}).textContent || '' }));
+      const open = [...root.querySelectorAll('details')].map(d => d.open);
+      const a = document.activeElement;
+      const foc = a && a !== document.body && root.contains(a) && a.id ? { id: a.id, s: a.selectionStart, e: a.selectionEnd } : null;
+      const r = fn.apply(this, arguments);
+      const now = [...(root.classList.contains('scroll') ? [root] : []), ...root.querySelectorAll('.scroll')];
+      for (const v of saved) { const e = now[v.i]; if (e && ((e.querySelector('th') || {}).textContent || '') === v.head) { e.scrollTop = v.top; e.scrollLeft = v.left; } }
+      root.querySelectorAll('details').forEach((d, i) => { if (open[i] != null) d.open = open[i]; });
+      if (foc) { const f = document.getElementById(foc.id); if (f && document.activeElement !== f) { try { f.focus({ preventScroll: true }); if (foc.s != null && f.setSelectionRange) f.setSelectionRange(foc.s, foc.e); } catch (e) {} } }
+      return r;
+    };
+  }
+  const rawRender = { renderPrediction, renderRounds, renderRoundDetail, renderStandings, renderStandTable, renderVisuals, renderTrophies, renderDash, renderOverview };
+  renderPrediction = keepView(renderPrediction, 'sec-predict');
+  renderRounds = keepView(renderRounds, 'sec-rounds');
+  renderRoundDetail = keepView(renderRoundDetail, 'roundDetail', () => S.roundSel);
+  renderStandings = keepView(renderStandings, 'sec-standings');
+  renderStandTable = keepView(renderStandTable, 'standTable', () => S.standFilter);
+  renderPlayer = keepView(renderPlayer, 'sec-player', pid => pid);
+  renderVisuals = keepView(renderVisuals, 'sec-visuals');
+  renderTrophies = keepView(renderTrophies, 'sec-trophies');
+  renderDash = keepView(renderDash, 'sec-dash', () => S.dashRound);
+  renderOverview = keepView(renderOverview, 'sec-overview');
+  rkRenderTable = keepView(rkRenderTable, 'rkTable', () => S.rk ? S.rk.sort + '/' + S.rk.sortDir + '/' + S.rk.tFilter + '/' + S.rk.refT : '');
+  rkRenderDrill = keepView(rkRenderDrill, 'rkDrill', () => S.rk ? S.rk.player + '/' + S.rk.refT : '');
+  /* Hook for tests/check-scroll.mjs: redraw every card the way the streaming updates do (raw = without the scroll keeping, to prove the test sees the bug) */
+  OGS.ui = { redraw(raw) { const R = raw ? rawRender : { renderPrediction, renderRounds, renderRoundDetail, renderStandings, renderStandTable, renderVisuals, renderTrophies, renderDash, renderOverview };
+    if (S.M && S.M.prediction) R.renderPrediction(); R.renderRounds(); (raw ? R.renderStandTable : R.renderStandings)(); R.renderDash(); R.renderVisuals(); R.renderTrophies(); R.renderOverview(); if (S.sel) renderPlayer(S.sel); } };
+
   window.addEventListener('hashchange', () => { const id = parseId(location.hash.slice(1)); if (id && (!S.M || S.M.tid !== id)) { $('tInput').value = String(id); load(); } });
   try { OGS.configureFromPage(); } catch (e) {}
   renderMethod();
