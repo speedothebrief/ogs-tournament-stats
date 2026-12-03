@@ -40,7 +40,9 @@
   }
   function howWeEstimate() {
     return `<details class="how-est" style="margin-top:14px"><summary>How we estimate</summary>
-      <div class="small" style="margin-top:8px">We compare each unfinished game to similar finished games in this tournament to estimate when it will end. A round starts once its last game finishes. Dates are shown as early, likely, and late.</div></details>`;
+      <div class="small" style="margin-top:8px">We compare each unfinished game to similar finished games in this tournament to estimate when it will end. A round starts once its last game finishes. Dates are shown as early, likely, and late.</div>
+      <div class="small" style="margin-top:8px"><b>Games in the scoring phase</b> (both players passed, now marking dead stones) are not treated like games still being played: their clocks are paused, and OGS gives the players 24 hours to agree on the marks, after which the game is scored as it stands. We estimate each one from how long finished games of this tournament that ended by score spent in that phase (those still scoring after the same time), and never later than the scoring timer OGS reports for that game. If no finished game is comparable, we show that timer as the latest end. Assumptions: a player changing the marks restarts the timer, which we do not model; games already waiting longer than any finished game fall back to the timer.</div>
+      <div class="small" style="margin-top:8px"><b>Paused games.</b> A game paused by vacation uses the time left on the clock when it was paused, not time that passed while it was paused. A game whose clock already ran out and is not paused is counted as ending now.</div></details>`;
   }
     function histogramSVG(P, now) {
     const W = 760, H = 150, pad = 30;
@@ -66,7 +68,8 @@
       for (const pid of h.cs.vacKeys) b.push(`<span class="badge b-vac">${esc(pname(pid))} on vacation</span>`);
       if (h.cs.weekendPaused) b.push('<span class="badge b-wk">weekend pause</span>');
       if (h.cs.playerPaused) b.push('<span class="badge b-res">paused</span>');
-      if (h.cs.stoneRemoval) b.push('<span class="badge b-ok">scoring</span>');
+      if (h.cs.stoneRemoval) b.push('<span class="badge b-ok" title="Marking dead stones: clocks are paused; OGS ends the game when its 24 h scoring timer runs out">scoring</span>');
+      if (h.cs.expired) b.push('<span class="badge b-res" title="The clock has run out; OGS will end the game by timeout">clock expired</span>');
       return b.join(' ');
     };
     const vacOf = id => { const f = M.fulls.get(id); return f && f.vacationLeft != null ? fmtDur(f.vacationLeft * 1000) : '?'; };
@@ -82,7 +85,7 @@
         <td>${gm.moves.length}</td><td>${mover}<br><span class="muted small">idle ${esc(fmtDur(cs.idle))}</span> ${badge(h)}</td>
         <td>${cs.noClock ? 'no limit' : esc(fmtDur(cs.clockLeft))}</td>
         <td>${cs.vacAllowed ? esc(vacOf(gm.black.id) + ' / ' + vacOf(gm.white.id)) : '<span class="muted">disabled</span>'}</td>
-        <td>${esc(fmtDate(cs.stall))}${cs.stallParts && !cs.stallParts.knownVac ? ' <span class="muted small">(vacation unknown)</span>' : ''}</td>
+        <td>${esc(fmtDate(cs.stall))}${cs.stoneRemoval ? ` <span class="muted small">(scoring timer${cs.srKnown ? '' : ', assumed 24 h'})</span>` : ''}${cs.stallParts && !cs.stallParts.knownVac ? ' <span class="muted small">(vacation unknown)</span>' : ''}</td>
         <td>${esc(fmtDate(g.p50, gp))}<br><span class="muted small">${esc(fmtDate(g.p10, gp))} – ${esc(fmtDate(g.p90, gp))}</span>${g.overrun ? '<br><span class="badge b-res" title="Already longer than the finished games we compared it with">long game</span>' : ''}</td>
         <td><b>${(g.pLast * 100).toFixed(g.pLast < 0.1 ? 1 : 0)}%</b></td></tr>`;
     }

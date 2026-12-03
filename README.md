@@ -174,3 +174,21 @@ That script checks that `/ogs-stats` redirects to `/ogs-stats/`, that `/ogs-stat
 - It only proxies the OGS API paths this page needs. Other paths are rejected.
 - A full load of a very large tournament (around 10,000 games) can take on the order of a couple of hours the first time, because the service is careful with OGS rate limits. After that, visits are fast.
 - If you stop the container, an unfinished crawl is saved and resumes when it starts again.
+
+## Scoring-phase games in the round-end prediction (v1.4.2)
+
+A game in the scoring (stone removal) phase used to be modelled like a game still being played. In the default analog model it has no
+comparable finished game when it is longer than all of them (a 337-move game in tournament 135150), so it was assumed to stall for
+`clock + vacation bank` (about 50 days), and it came out as "the last game" in 54% of runs (97% later in the round, when fewer games are open).
+In reality the players' clocks are paused in that phase and OGS gives them 24 hours (`clock.stone_removal_expiration`, always
+`paused_since + 86,401 s` in the live records) to agree on the marks.
+
+Now (`scoringPlan` / `scoringDraw` in `src/2_engine.js`):
+- the end of a scoring game is drawn from finished games of the same tournament that ended by score (two final passes), taking the time from the second pass
+  to the end, among those still scoring after the same time (135150: 28 samples, median 0.65 h, max 15.6 h), and never later than the scoring timer;
+- with no comparable sample it ends at the timer; a timer already in the past (old cached data) means "ends now";
+- a player changing the marks restarts the timer; that is not modelled (assumption stated in "How we estimate");
+- the clock of a paused game (vacation, pause, scoring) is not charged for the time since the pause began, also when the pause began before the opponent's last move;
+- an unpaused game whose clock already ran out is counted as ending now.
+
+Tests: `node tests/check-scoring.cjs` (synthetic scoring, paused and expired games; both models; worker identical to main thread).

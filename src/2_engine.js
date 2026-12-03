@@ -621,7 +621,7 @@ const OGS = (function () {
   function slimClock(c) {
     if (!c) return null;
     const pt = x => x ? { thinking_time: x.thinking_time, periods: x.periods, period_time: x.period_time, moves_left: x.moves_left, block_time: x.block_time } : null;
-    return { current_player: c.current_player, last_move: c.last_move, expiration: c.expiration, paused_since: c.paused_since,
+    return { current_player: c.current_player, last_move: c.last_move, expiration: c.expiration, paused_since: c.paused_since, stone_removal_expiration: c.stone_removal_expiration,
       black_time: pt(c.black_time), white_time: pt(c.white_time), black_player_id: c.black_player_id, white_player_id: c.white_player_id };
   }
   function slimGame(g) {
@@ -677,6 +677,10 @@ const OGS = (function () {
     }
     return act;
   }
+  /* OGS gives the players 24 hours to agree on the dead stones in a scoring (stone removal) phase: clock.stone_removal_expiration - paused_since
+     is exactly 86,401 s in the live 135150 games, and the forum/OGS issue tracker describe the same 24 h timer for correspondence games.
+     Used only when the game record carries no stone_removal_expiration (e.g. data cached by an older version). */
+  const STONE_REMOVAL_MS = 24 * 3600e3;
   /* wall-clock time needed to consume `active` ms starting at `start` with weekend pauses */
   function wallForActive(start, active, weekends) {
     if (!weekends || active <= 0) return Math.max(0, active);
@@ -718,7 +722,9 @@ const OGS = (function () {
     // clock stops while any player in the game is on vacation; use paused_since if the pause began after the last move
     let stopAt = now;
     const pausedSince = Number(c.paused_since || g.paused_since) || null;
-    if ((vacKeys.length || playerPaused) && pausedSince && pausedSince > lastMove) stopAt = pausedSince;
+    // While the clock is paused (vacation, manual pause, stone removal) it does not run. A pause that began BEFORE the last move
+    // (e.g. the opponent moved while this player was on vacation) means no time has been used since that move.
+    if ((vacKeys.length || playerPaused || stoneRemoval) && pausedSince) stopAt = Math.min(now, Math.max(lastMove, pausedSince));
     const activeElapsed = activeBetween(lastMove, stopAt, g.weekends);
     const total = clockTotalSec(cpColor ? c[cpColor + '_time'] : null, g.tc);
     const clockLeft = (total == null || noClock) ? null : Math.max(0, total * SEC - activeElapsed);
@@ -744,8 +750,22 @@ const OGS = (function () {
         stallParts = { frozen, clockWall, vacUse: 0, knownVac: !vacAllowed };
       }
     }
+    // Scoring (stone removal) phase: the players' clocks are paused; the only timer is OGS's stone-removal timer
+    // (clock.stone_removal_expiration, 24 h from the start of the phase or the last change of the marks). When it runs out the
+    // game is scored as it stands, so that is when the game ends if nobody does anything.
+    let srSince = null, srExpire = null, srKnown = false;
+    if (stoneRemoval) {
+      srSince = pausedSince || lastMove;
+      const e = Number(c.stone_removal_expiration);
+      srKnown = e > 0;
+      srExpire = srKnown ? e : srSince + STONE_REMOVAL_MS;
+      stall = srExpire;
+      stallParts = { frozen: 0, clockWall: 0, vacUse: 0, knownVac: true, stoneRemoval: true, srKnown };
+    }
     return { cpId, cpColor, oppId, idle: Math.max(0, now - lastMove), lastMove, clockLeft, stall, stallParts, vacKeys, weekendPaused,
-      playerPaused, stoneRemoval, noClock, vacAllowed, tcSystem };
+      playerPaused, stoneRemoval, srSince, srExpire, srKnown, noClock, vacAllowed, tcSystem,
+      // the clock has run out and nothing pauses it: OGS ends the game by timeout as soon as its server notices
+      expired: !stoneRemoval && stall != null && stall <= now };
   }
 
   /* split a game's move times by color */
@@ -777,6 +797,22 @@ const OGS = (function () {
     kFrac: 0.3,
     paceScale: 0.5,
   };
+  /* ---------- scoring (stone removal) phase model ----------
+     Evidence (tournament 135150, 28 finished games that ended by score; scratch/pred/scoredur.py): the phase after the two passes took
+     median 0.65 h, 75% under 3.6 h, longest 15.6 h, none longer than the 24 h stone-removal timer. So for an open game already
+     `elapsed` into the phase we draw from the finished games that were still in the phase after that long (their remaining time),
+     and never later than the timer that is running (clock.stone_removal_expiration). With no such sample we fall back to the timer
+     itself, which is the latest it can end unless a player changes the marks (that restarts the timer; we do not model it). */
+  function scoringPlan(series, cs, now) {
+    const el = Math.max(0, now - cs.srSince), rem = Math.max(0, cs.srExpire - now);
+    const rs = []; let nAll = 0;
+    for (const q of series || []) if (q.sd != null) { nAll++; if (q.sd > el) rs.push(q.sd - el); }
+    return { rem, rs, nAll, elapsed: el };
+  }
+  function scoringDraw(plan, rnd) { // -> ms from now; sets plan.capped when the timer decided it
+    if (plan.rs.length) { const v = plan.rs[Math.floor(rnd() * plan.rs.length)]; if (v < plan.rem) return v; }
+    plan.capped = (plan.capped || 0) + 1; return plan.rem;
+  }
   function predict(ctx) {
     const { holdouts, pool, now, seed = 12345, sims = ASSUME.sims } = ctx;
     const rnd = mulberry32(seed);
@@ -791,7 +827,8 @@ const OGS = (function () {
       const m = h.game.moves.length;
       const tStart = upperBound(totals, m);
       return { h, ownCur, ownOth, m, tStart, wCur: ASSUME.ownWeight * Math.min(1, ownCur.length / ASSUME.ownFull), wOth: ASSUME.ownWeight * Math.min(1, ownOth.length / ASSUME.ownFull),
-        stallRel: h.cs.stall != null ? h.cs.stall - now : Infinity, idle: h.cs.idle, ends: new Float64Array(sims), lastCount: 0, stallCount: 0, overrun: tStart >= totals.length };
+        stallRel: h.cs.stall != null ? h.cs.stall - now : Infinity, idle: h.cs.idle, ends: new Float64Array(sims), lastCount: 0, stallCount: 0, overrun: tStart >= totals.length,
+        sr: h.cs.stoneRemoval ? scoringPlan(pool.series, h.cs, now) : null };
     });
     const pick = (arr) => arr[Math.floor(rnd() * arr.length)];
     function drawMove(own, w) {
@@ -804,7 +841,7 @@ const OGS = (function () {
       for (let gi = 0; gi < G; gi++) {
         const p = prepared[gi];
         let end;
-        if (p.h.cs.stoneRemoval) { end = now + Math.min(p.stallRel, (poolTimes.length ? pick(poolTimes) : DAY)); }
+        if (p.sr) { end = now + scoringDraw(p.sr, rnd); if (p.sr.capped) { p.stallCount = p.sr.capped; } }
         else {
           // 1) the move currently pending, conditional on it lasting longer than the idle time so far
           const iOwn = upperBound(p.ownCur, p.idle), iPool = upperBound(poolTimes, p.idle);
@@ -873,7 +910,8 @@ const OGS = (function () {
       const k = Math.min(elig.length, Math.max(ASSUME.kMin, Math.ceil(ASSUME.kFrac * elig.length)));
       const nb = elig.slice(0, k);
       const stallRel = h.cs.stall != null ? h.cs.stall - now : null;
-      return { h, m, nb, stallRel, idle, ends: new Float64Array(sims), lastCount: 0, stallCount: 0, overrun: nb.length === 0 };
+      const sr = h.cs.stoneRemoval ? scoringPlan(series, h.cs, now) : null;
+      return { h, m, nb, stallRel, idle, sr, ends: new Float64Array(sims), lastCount: 0, stallCount: 0, overrun: sr ? false : nb.length === 0 };
     });
     const roundEnds = new Float64Array(sims);
     for (let s = 0; s < sims; s++) {
@@ -881,7 +919,9 @@ const OGS = (function () {
       for (let gi = 0; gi < G; gi++) {
         const p = prepared[gi];
         let end;
-        if (p.nb.length) {
+        if (p.sr) { end = now + scoringDraw(p.sr, rnd); p.stallCount = p.sr.capped || 0; }
+        else if (p.h.cs.expired) { end = now; }
+        else if (p.nb.length) {
           const q = p.nb[Math.floor(rnd() * p.nb.length)];
           end = now + q.left * Math.pow(q.ratio, ASSUME.paceScale);
         } else if (p.stallRel != null) { end = now + p.stallRel; p.stallCount++; }
@@ -895,7 +935,7 @@ const OGS = (function () {
     const sorted = Float64Array.from(roundEnds).sort();
     const games = prepared.map(p => {
       const e = Float64Array.from(p.ends).sort();
-      return { id: p.h.game ? p.h.game.id : p.h.id, p10: quantile(e, 0.1), p50: quantile(e, 0.5), p90: quantile(e, 0.9), pLast: p.lastCount / sims, pStall: p.stallCount / sims, overrun: p.overrun, analogs: p.nb.length, h: p.h };
+      return { id: p.h.game ? p.h.game.id : p.h.id, p10: quantile(e, 0.1), p50: quantile(e, 0.5), p90: quantile(e, 0.9), pLast: p.lastCount / sims, pStall: p.stallCount / sims, overrun: p.overrun, analogs: p.sr ? p.sr.rs.length : p.nb.length, scoring: p.sr ? { elapsed: p.sr.elapsed, remaining: p.sr.rem, samples: p.sr.rs.length, of: p.sr.nAll } : null, h: p.h };
     }).sort((a, b) => b.pLast - a.pLast || b.p50 - a.p50);
     const pt = Float64Array.from(pool.moveTimes || []).sort(), tt = Int32Array.from(pool.totals || []).sort();
     return { model: 'analog', sims, roundEnds: sorted, p05: quantile(sorted, 0.05), p95: quantile(sorted, 0.95), p10: quantile(sorted, 0.1), p25: quantile(sorted, 0.25), p50: quantile(sorted, 0.5), p75: quantile(sorted, 0.75), p90: quantile(sorted, 0.9), games,
@@ -1001,7 +1041,7 @@ const OGS = (function () {
   const PRED = { worker: null, failed: false, sent: new Map(), lastM: null, waiters: new Map(), rid: 0, want: null, running: null,
     lastCost: 0, lastEndAt: -1e9, stats: { runs: 0, worker: 0, sync: 0, maxMainMs: 0, totalMainMs: 0, totalWorkerMs: 0 } };
   function predWorkerSource() {
-    return ['var ASSUME = {};', quantile, mulberry32, predictAnalog].map(f => typeof f === 'string' ? f : f.toString()).join('\n') + '\n(' + predictWorkerMain.toString() + ')();';
+    return ['var ASSUME = {};', quantile, mulberry32, scoringPlan, scoringDraw, predictAnalog].map(f => typeof f === 'string' ? f : f.toString()).join('\n') + '\n(' + predictWorkerMain.toString() + ')();';
   }
   function predWorker() {
     if (PRED.worker) return PRED.worker;
@@ -1032,7 +1072,7 @@ const OGS = (function () {
     const mt = new Float64Array(n);
     let k = 0; for (let i = 0; i < T; i++) if (mv[i][2] > 0) mt[k++] = mv[i][2];
     const it = { id: g.id, T, mt, cum: null, dur: 0 };
-    if (g.started && g.ended > g.started) { const s = seriesOf(g); it.cum = s.cum; it.dur = s.dur; }
+    if (g.started && g.ended > g.started) { const s = seriesOf(g); it.cum = s.cum; it.dur = s.dur; it.sd = s.sd; }
     return it;
   }
   const tick = () => new Promise(r => setTimeout(r, 0));
@@ -1052,7 +1092,7 @@ const OGS = (function () {
     flush();
     const hs = M.holdouts;
     for (const h of hs) h.cs = gameClockState(h.game, M.fulls, M.t, now);
-    const stubs = hs.map(h => ({ id: h.game.id, nMoves: h.game.moves.length, elapsed: h.game.moves.reduce((s, x) => s + (x[2] > 0 ? x[2] : 0), 0), cs: { idle: h.cs.idle, stall: h.cs.stall } }));
+    const stubs = hs.map(h => ({ id: h.game.id, nMoves: h.game.moves.length, elapsed: h.game.moves.reduce((s, x) => s + (x[2] > 0 ? x[2] : 0), 0), cs: { idle: h.cs.idle, stall: h.cs.stall, stoneRemoval: h.cs.stoneRemoval, srSince: h.cs.srSince, srExpire: h.cs.srExpire, expired: h.cs.expired } }));
     const rid = ++PRED.rid;
     const reply = new Promise((resolve, reject) => PRED.waiters.set(rid, { resolve, reject }));
     w.postMessage({ op: 'predict', rid, order: fin.map(g => g.id), holdouts: stubs, now, seed: M.tid,
@@ -1510,7 +1550,16 @@ const OGS = (function () {
   function seriesOf(g) {
     const cum = new Float64Array(g.moves.length + 1);
     for (let i = 0; i < g.moves.length; i++) cum[i + 1] = cum[i] + Math.max(0, g.moves[i][2] || 0);
-    return { id: g.id, T: g.moves.length, cum, dur: Math.max(g.ended - g.started, cum[g.moves.length]) };
+    const dur = Math.max(g.ended - g.started, cum[g.moves.length]);
+    return { id: g.id, T: g.moves.length, cum, dur, sd: scoringTail(g, cum[g.moves.length], dur) };
+  }
+  /* time spent in the scoring phase of a game that ended by score (two final passes, no timeout/resignation/DQ): from the second
+     pass to the end. null for every other game. */
+  function scoringTail(g, cumEnd, dur) {
+    const mv = g.moves, n = mv.length;
+    if (n < 2 || !g.ended || g.annulled || !(mv[n - 1][0] < 0 && mv[n - 1][1] < 0 && mv[n - 2][0] < 0 && mv[n - 2][1] < 0)) return null;
+    if (/timeout|resign|disqual|cancel|abandon/i.test(g.outcome || '')) return null;
+    return Math.max(0, dur - cumEnd);
   }
   function buildPool(games) {
     // annulled games are kept: they still ended at a real time, and that is what matters for when a round ends
