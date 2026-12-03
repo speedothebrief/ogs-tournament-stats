@@ -31,6 +31,7 @@ function normalizeApiPath(p) {
     if (n < 1 || n > 100) return null;
     return s;
   }
+  if (/^tournaments\/\d+\/players\/all\/?$/.test(s)) return s.replace(/\/$/, ''); // whole player list, one request (1.5.0)
   if (/^games\/\d+$/.test(s)) return s;
   if (/^players\/\d+\/full$/.test(s)) return s;
   return null;
@@ -41,9 +42,30 @@ function cacheKey(path) {
   if ((m = /^tournaments\/(\d+)$/.exec(path))) return 't:' + m[1];
   if ((m = /^tournaments\/(\d+)\/rounds$/.exec(path))) return 'r:' + m[1];
   if ((m = /^tournaments\/(\d+)\/players\?page_size=\d+&page=(\d+)$/.exec(path))) return 'p:' + m[1] + ':' + m[2];
+  if ((m = /^tournaments\/(\d+)\/players\/all$/.exec(path))) return 'p:' + m[1] + ':0'; // page 0 = the whole list (bulk shape)
   if ((m = /^games\/(\d+)$/.exec(path))) return 'g:' + m[1];
   if ((m = /^players\/(\d+)\/full$/.exec(path))) return 'f:' + m[1];
   return null;
+}
+
+/* Where an allowed path is fetched from. Everything is api/v1 except the whole player list, which api/v1 only answers with a redirect
+   to the termination API: it is requested there directly (one request instead of a 303 + the request). */
+function upstreamUrl(norm) {
+  let m;
+  if ((m = /^tournaments\/(\d+)\/players\/all$/.exec(norm))) return OGS_TERM + 'tournament/' + m[1] + '/players';
+  return OGS_API + norm;
+}
+
+/* Is this a body worth storing for that path? Only the bulk player list is checked (a map of player id -> entry): a bad shape is not
+   cached, and the browser then falls back to the paged list. */
+function validBody(norm, body) {
+  if (/^tournaments\/\d+\/players\/all$/.test(norm)) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
+    const vals = Object.values(body);
+    if (!vals.length) return false;
+    for (const v of vals) if (!v || typeof v !== 'object' || !(Number(v.id) > 0)) return false;
+  }
+  return true;
 }
 
 function ratingHistoryUrl(playerId) {
@@ -111,11 +133,11 @@ function createLimiter(opts = {}) {
         headers: { Accept: asText ? 'text/plain, */*' : 'application/json', 'User-Agent': UA },
         redirect: 'manual'
       });
-      // Refuse to follow a redirect off the OGS API (or, for text, the OGS termination API)
+      // Refuse to follow a redirect off the OGS API / termination API
       if (res.status >= 300 && res.status < 400) {
         const loc = res.headers.get('location') || '';
         const abs = new URL(loc, url);
-        if (!(abs.href.startsWith(OGS_API) || (asText && abs.href.startsWith(OGS_TERM)))) {
+        if (!(abs.href.startsWith(OGS_API) || abs.href.startsWith(OGS_TERM))) {
           const e = new Error('Refused redirect away from the OGS API');
           e.status = 502;
           throw e;
@@ -186,7 +208,11 @@ function createLimiter(opts = {}) {
     const key = cacheKey(norm);
     const inflightKey = key || norm;
     if (inflight.has(inflightKey)) return inflight.get(inflightKey);
-    const p = enqueue(OGS_API + norm, { priority: opts.priority, timeout: opts.timeout || (norm.endsWith('/rounds') ? 45000 : 20000) })
+    const p = enqueue(upstreamUrl(norm), { priority: opts.priority, timeout: opts.timeout || (norm.endsWith('/rounds') ? 45000 : norm.endsWith('/players/all') ? 60000 : 20000) })
+      .then(body => {
+        if (!validBody(norm, body)) { const e = new Error('Unexpected response shape from OGS for ' + norm); e.status = 502; throw e; }
+        return body;
+      })
       .finally(() => inflight.delete(inflightKey));
     inflight.set(inflightKey, p);
     return p;
@@ -223,4 +249,4 @@ function createLimiter(opts = {}) {
   return { fetchPath, fetchRatingHistory, enqueue, stats, inflight };
 }
 
-module.exports = { normalizeApiPath, cacheKey, tournamentIdFromPath, createLimiter, ratingHistoryUrl, OGS_API, OGS_TERM };
+module.exports = { normalizeApiPath, cacheKey, tournamentIdFromPath, createLimiter, ratingHistoryUrl, upstreamUrl, validBody, OGS_API, OGS_TERM };

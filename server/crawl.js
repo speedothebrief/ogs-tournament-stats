@@ -148,6 +148,12 @@ function createCrawler({ store, limiter, dataDir, refreshMs, minForceMs, now }) 
     return { data: await fetchAndStore(path, priority), cache: 'MISS' };
   }
 
+  /* Paged player records from before 1.5.0, and no bulk record yet: while no refresh cycle is open, keep serving the pages. */
+  function legacyPagesOnly(tid, job) {
+    if (!tid || store.info('p:' + tid + ':0') || !store.info('p:' + tid + ':1')) return false;
+    return !job || job.cycleStartedAt == null;
+  }
+
   async function refreshJobCounts(job) {
     if (!job.ids || !job.ids.length) return;
     await store.ready();
@@ -188,17 +194,25 @@ function createCrawler({ store, limiter, dataDir, refreshMs, minForceMs, now }) 
       await saveJob(job);
       emit(job, 'progress');
 
-      // Player list (small) so the next visitor's first paint is cached too
+      // Player list so the next visitor's first paint is cached too: one bulk request (1.5.0); the paged list only if that fails.
+      // Inside the daily window a tournament cached by an older version keeps its paged records (no OGS request just for the new shape).
       try {
-        const first = await getCached('tournaments/' + job.tid + '/players?page_size=100&page=1', 1, job);
-        const count = first.data && first.data.count;
-        const pages = count ? Math.ceil(count / 100) : 1;
-        for (let p = 2; p <= pages; p++) {
-          if (job.abort) break;
-          await getCached('tournaments/' + job.tid + '/players?page_size=100&page=' + p, 1, job);
+        const bulkPath = 'tournaments/' + job.tid + '/players/all';
+        let bulkOk = false;
+        if (!legacyPagesOnly(job.tid, job)) {
+          try { await getCached(bulkPath, 1, job); bulkOk = true; } catch (e) { bulkOk = false; }
+        }
+        if (!bulkOk) {
+          const first = await getCached('tournaments/' + job.tid + '/players?page_size=100&page=1', 1, job);
+          const count = first.data && first.data.count;
+          const pages = count ? Math.ceil(count / 100) : 1;
+          for (let p = 2; p <= pages; p++) {
+            if (job.abort) break;
+            await getCached('tournaments/' + job.tid + '/players?page_size=100&page=' + p, 1, job);
+          }
         }
       } catch (e) {
-        // Player pages are helpful, not required for the game crawl
+        // The player list is helpful, not required for the game crawl
       }
 
       const haveSet = new Set(job.cached);
@@ -345,6 +359,10 @@ function createCrawler({ store, limiter, dataDir, refreshMs, minForceMs, now }) 
     const t = tournamentIdFromPath(path) || intId(tid);
     let g = null;
     if (t) { try { g = await gate(t); } catch (e) { g = null; } }
+    if (key && /^p:\d+:0$/.test(key) && !store.info(key) && g && g.mode === 'cache' && legacyPagesOnly(t, null)) {
+      // the whole-list request for a tournament whose player list is cached as pages (older version): the browser reads the pages
+      throw Object.assign(new Error('Player list is cached as pages; use the paged list'), { status: 409, usePages: true });
+    }
     if (key) {
       const m = store.info(key);
       if (usable(m, g)) {

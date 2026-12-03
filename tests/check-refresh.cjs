@@ -25,6 +25,7 @@ function mockOgs() {
       calls.push(p); await new Promise(r => setImmediate(r));
       if (p === 'tournaments/7') return { id: 7, name: 'Mock', ended: null };
       if (p === 'tournaments/7/rounds') return [{ round_number: 1, byes: [], matches: [{ black: 1, white: 2, result: 'B+1', gameid: 10 }, { black: 3, white: 4, result: up.g11 ? 'W+2' : '', gameid: 11 }, { black: 5, white: 6, result: up.g12 ? 'B+R' : '', gameid: 12 }] }];
+      if (p === 'tournaments/7/players/all') return { 1: { id: 1, username: 'a', ranking: 20, points: 1, rank: 0, disqualified: 0, resigned: 0, eliminated: 0 } };
       if (/^tournaments\/7\/players\?/.test(p)) return { count: 1, next: null, results: [{ player: { id: 1, username: 'a', ranking: 20 }, points: '1' }] };
       if (p === 'games/10') return game(10, true);
       if (p === 'games/11') return game(11, up.g11);
@@ -50,7 +51,7 @@ const asc = a => a.slice().sort();
   {
     const dir = tmp(), clock = { t: T0 }, ogs = mockOgs(); const { store, crawler } = await rig(dir, clock, ogs);
     let job = await settle(crawler);
-    eq(asc(ogs.take()), asc(['tournaments/7', 'tournaments/7/rounds', 'tournaments/7/players?page_size=100&page=1', ...GAME_PATHS]), 'first visit fetches everything once');
+    eq(asc(ogs.take()), asc(['tournaments/7', 'tournaments/7/rounds', 'tournaments/7/players/all', ...GAME_PATHS]), 'first visit fetches everything once');
     ok(job.state === 'done' && job.have === 3 && job.total === 3, 'first visit: crawl done');
     eq([job.refreshedAt, job.cycleStartedAt], [T0, null], 'refreshedAt stamped when the cycle completes');
     const file = JSON.parse(fs.readFileSync(path.join(dir, 'crawls', '7.json'), 'utf8')); eq([file.refreshedAt, file.cycleStartedAt], [T0, null], 'persisted in the crawl state file');
@@ -58,7 +59,7 @@ const asc = a => a.slice().sort();
     clock.t = T0 + 3 * H + 12 * MIN;
     ok(!store.isFresh(store.info('g:11')) && !store.isFresh(store.info('t:7')), 'precondition: the TTLs of the open game and the status are over');
     job = await settle(crawler); ok(!job.running && job.state === 'done', 'no crawl started inside the window');
-    for (const p of ['tournaments/7', 'tournaments/7/rounds', 'tournaments/7/players?page_size=100&page=1', ...GAME_PATHS]) { const r = await crawler.serve(p, { tid: 7 }); ok(r.cache === 'HIT' && r.data, 'served from cache: ' + p); }
+    for (const p of ['tournaments/7', 'tournaments/7/rounds', 'tournaments/7/players/all', ...GAME_PATHS]) { const r = await crawler.serve(p, { tid: 7 }); ok(r.cache === 'HIT' && r.data, 'served from cache: ' + p); }
     eq(ogs.take(), [], 'visit 3 h after the refresh: ZERO OGS requests');
     const st = await crawler.getStatus(7); ok(st.refresh.mode === 'cache' && st.refresh.refreshedAt === T0 && st.refresh.nextAt === T0 + 24 * H && st.refresh.now === clock.t, 'status reports last refresh and next refresh');
     // a game request carrying only the tournament header obeys the gate; one without it keeps the old TTL behaviour
@@ -73,13 +74,13 @@ const asc = a => a.slice().sort();
     clock.t = T0 + 24 * H + MIN;
     const g = await crawler.gate(7); ok(g.mode === 'refresh' && g.since === clock.t, 'gate opens a refresh cycle when the window has passed');
     job = await settle(crawler);
-    eq(asc(ogs.take()), asc(['tournaments/7', 'tournaments/7/rounds', 'tournaments/7/players?page_size=100&page=1', 'games/11', 'games/12']), 'after 24 h: status, rounds, players and the two OPEN games; NOT the finished game 10');
+    eq(asc(ogs.take()), asc(['tournaments/7', 'tournaments/7/rounds', 'tournaments/7/players/all', 'games/11', 'games/12']), 'after 24 h: status, rounds, players and the two OPEN games; NOT the finished game 10');
     ok(job.refreshedAt === clock.t && job.cycleStartedAt === null && job.state === 'done', 'cycle complete, new refreshedAt');
     ok(store.info('g:11').exp === 0, 'game 11 ended upstream: now stored as immutable');
     const r11 = await crawler.serve('games/11', { tid: 7 }); ok(r11.cache === 'HIT' && r11.data.ended, 'ended game served from cache');
     // a later cycle no longer fetches game 11 (finished) but still fetches 12
     clock.t += 25 * H; await settle(crawler);
-    eq(asc(ogs.take()), asc(['tournaments/7', 'tournaments/7/rounds', 'tournaments/7/players?page_size=100&page=1', 'games/12']), 'finished games are never re-fetched');
+    eq(asc(ogs.take()), asc(['tournaments/7', 'tournaments/7/rounds', 'tournaments/7/players/all', 'games/12']), 'finished games are never re-fetched');
     // the same cycle also covers requests from the page while the cycle is open: each record is fetched once per cycle
     clock.t += 25 * H; const a = await crawler.serve('tournaments/7', {}); const b = await crawler.serve('games/12', { tid: 7 }); await settle(crawler);
     const c = asc(ogs.take()); ok(c.filter(x => x === 'tournaments/7').length === 1 && c.filter(x => x === 'games/12').length === 1 && !c.includes('games/10') && !c.includes('games/11'), 'one fetch per record per cycle: ' + c.join(','));
@@ -120,7 +121,7 @@ const asc = a => a.slice().sort();
     let err = null; try { await crawler.forceRefresh(7); } catch (e) { err = e; }
     ok(err && err.status === 429 && err.retryAfterMs === 40 * MIN, 'refresh now within the minimum interval is refused (429) and says when'); eq(ogs.take(), [], 'and fetched nothing');
     clock.t = T0 + 61 * MIN; const r = await crawler.forceRefresh(7); ok(r.started, 'allowed after the minimum interval'); await crawler.getJob(7).promise;
-    eq(asc(ogs.take()), asc(['tournaments/7', 'tournaments/7/rounds', 'tournaments/7/players?page_size=100&page=1', 'games/11', 'games/12']), 'forced refresh: open games + status, still not the finished one');
+    eq(asc(ogs.take()), asc(['tournaments/7', 'tournaments/7/rounds', 'tournaments/7/players/all', 'games/11', 'games/12']), 'forced refresh: open games + status, still not the finished one');
     clock.t += 30 * MIN; let err2 = null; try { await crawler.forceRefresh(7); } catch (e) { err2 = e; } ok(err2 && err2.status === 429, 'the interval restarts after a refresh');
   }
 

@@ -16,7 +16,14 @@ const page = p => ({ count: N, next: null, results: IDS.slice((p - 1) * 100, p *
     const calls = { hist: new Map(), pages: 0 };
     return {
       calls,
-      async fetchPath(p) { calls.pages++; const m = /page=(\d+)/.exec(p); return page(Number(m[1])); },
+      async fetchPath(p) {
+        if (/\/players\/all$/.test(p)) { // 1.5.0: the bulk list; opts.bulk = serve it, else it fails like an unreachable endpoint
+          calls.bulk = (calls.bulk || 0) + 1;
+          if (!opts.bulk) throw Object.assign(new Error('HTTP 404'), { status: 404 });
+          const o = {}; IDS.forEach((id, i) => { o[id] = { id, username: 'u' + id, points: i % 7, rank: 0, disqualified: 0, resigned: 0, eliminated: 0 }; }); return o;
+        }
+        calls.pages++; const m = /page=(\d+)/.exec(p); return page(Number(m[1]));
+      },
       async fetchRatingHistory(id, o) {
         calls.hist.set(id, (calls.hist.get(id) || 0) + 1); (calls.prio = calls.prio || new Map()).set(id, o && o.priority);
         if (opts.delay) await sleep(opts.delay);
@@ -51,6 +58,21 @@ const page = p => ({ count: N, next: null, results: IDS.slice((p - 1) * 100, p *
     ok(refetched === 1, 'a second start only re-asks what is missing (' + refetched + ')');
     // job file written with the new dir name; keys use the new letter only
     ok(fs.existsSync(path.join(dir, 'ratings', '59567.json')), 'job file'); ok(fs.existsSync(path.join(dir, 'kv', 'h_1000.json')), 'kv file h_<id>.json');
+  }
+  // 1b. (1.5.0) the bulk player list: one request instead of the pages, every player once; a cached paged list is still used as is
+  {
+    const dir = path.join(tmp, 'bulk'); const store = createStore(dir); await store.ready();
+    const lim = mkLimiter({ bulk: true }); const R = createRatings({ store, limiter: lim, dataDir: dir, workers: 4, saveEvery: 50 });
+    await R.start(59567);
+    const st = await waitFor(async () => { const s = await R.getStatus(59567); return s.state !== 'running' ? s : null; });
+    ok(st.total === N && lim.calls.bulk === 1 && lim.calls.pages === 0, 'bulk list: one request, no pages (' + lim.calls.bulk + '/' + lim.calls.pages + ') total ' + st.total);
+    ok(!!store.info('p:59567:0'), 'bulk list cached under p:<tid>:0');
+    const dir2 = path.join(tmp, 'legacy'); const store2 = createStore(dir2); await store2.ready();
+    for (let p = 1; p <= 3; p++) await store2.put('p:59567:' + p, page(p));
+    const lim2 = mkLimiter({ bulk: true }); const R2 = createRatings({ store: store2, limiter: lim2, dataDir: dir2, workers: 4, saveEvery: 50 });
+    await R2.start(59567);
+    const st2 = await waitFor(async () => { const s = await R2.getStatus(59567); return s.state !== 'running' ? s : null; });
+    ok(st2.total === N && !lim2.calls.bulk && lim2.calls.pages === 0, 'pages cached by an older version: used as they are, nothing fetched (' + (lim2.calls.bulk || 0) + '/' + lim2.calls.pages + ')');
   }
   // 2. restart in the middle: no history is fetched twice, and the crawl resumes by itself
   {

@@ -171,7 +171,7 @@ That script checks that `/ogs-stats` redirects to `/ogs-stats/`, that `/ogs-stat
 ## What the cache will and will not do
 
 - It only fetches a tournament when someone asks for that tournament.
-- It only proxies the OGS API paths this page needs. Other paths are rejected.
+- It only proxies the OGS API paths this page needs (tournament, rounds, the player list, games, players' active games, rating histories). Other paths are rejected.
 - A full load of a very large tournament (around 10,000 games) can take on the order of a couple of hours the first time, because the service is careful with OGS rate limits. After that, visits are fast.
 - If you stop the container, an unfinished crawl is saved and resumes when it starts again.
 
@@ -203,3 +203,14 @@ The Player view asks the cache server for just that player: `GET /api/tournament
 - Opened without the cache server, the Player view shows the *needs the cache server* note instead of the plot.
 
 Tests: `node tests/check-rank-player.mjs [--shots <dir>]` (headless Chrome on a mock OGS: rank card has no player list, loading note then plot, one request per player, 404 for outsiders, full crawl fills the field card, scroll position kept, no-server message) and `node tests/check-ratings-server.cjs` (endpoint unit checks).
+
+## The player list in one request (v1.5.0)
+
+The tournament's player list (standings, points, SOS/SODOS, ranks, disqualified/withdrawn/eliminated flags) used to be read 100 players per request (`api/v1/tournaments/<id>/players?page_size=100&page=N`: 23 requests for tournament 59567). With the cache server it is now one request: `api/v1/tournaments/<id>/players/all/` is OGS's documented "all tournament players" call, which redirects to `termination-api/tournament/<id>/players`; the server asks that URL directly.
+- *Same data.* The bulk answer is a map `{ "<player id>": { id, username, country, ratings.overall, ranking, professional, points, net_points, sos, sodos, rank, disqualified, resigned, eliminated } }` with real numbers and 0/1 flags (the pages send `"18.00000"` strings and booleans). It is adapted to exactly the records the pages gave; on real 59567 data, 100 players read both ways seconds apart were identical in every field the app reads. The pages also carry the tournament-entry record id and `tournament`, which the app never used.
+- *Better data.* OGS's paged order is not stable between players with equal scores, so a list read page by page can repeat some players and miss others (59567, read Dec 2: 3 players twice, 3 missing). The bulk list has every player once. The paged fallback now also keeps each player once.
+- *Fallback.* If the bulk call fails, times out (60 s) or returns something that is not that map, the page loads the paged list as before (the server does not cache a bad answer). Browser-only mode always uses the pages: the termination API sends no CORS header, so a browser cannot call it from another site.
+- *Cache.* The bulk list is cached under `p:<id>:0`; pages keep `p:<id>:<page>`. Pages cached by older versions keep working: inside the daily refresh window the server answers the bulk request with 409 when it has the pages but no bulk record yet, and the page then reads the cached pages (no OGS request just because the version changed). The next daily refresh fetches the bulk list once; the old page records then expire as usual.
+- The rating-history crawl reads its player ids from the same list (bulk record first, pages if that is all there is).
+
+Tests: `node tests/check-players-bulk.cjs` (adapter on real 59567 samples, fallbacks, legacy pages, bad bodies), `node tests/check-refresh.cjs`, `node tests/check-ratings-server.cjs`.

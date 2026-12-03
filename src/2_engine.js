@@ -617,6 +617,26 @@ const OGS = (function () {
         dq: !!r.disqualified, resigned: !!r.resigned, eliminated: !!r.eliminated };
     }) };
   }
+  /* The whole player list in one request (1.5.0): api/v1/tournaments/<id>/players/all/ redirects to termination-api/tournament/<id>/players,
+     a map { "<player id>": { id, username, country, ratings: { overall }, ranking, professional: 0|1, points, net_points, sos, sodos, rank,
+     disqualified: 0|1, resigned: 0|1, eliminated: 0|1 } }. Numbers are numbers (the paged list sends "18.00000" strings) and flags are 0/1.
+     Same slim shape as slimPlayersPage. Throws on anything that does not look like that map, so the caller falls back to the paged list. */
+  function slimPlayersAll(d) {
+    const bad = () => Object.assign(new Error('Unexpected shape of the bulk player list'), { badShape: true });
+    if (!d || typeof d !== 'object' || Array.isArray(d)) throw bad();
+    const vals = Object.values(d);
+    if (!vals.length) throw bad(); // an empty map is more likely an error than a tournament without players: let the paged list say so
+    const results = vals.map(b => {
+      if (!b || typeof b !== 'object' || !(Number(b.id) > 0) || typeof b.username !== 'string') throw bad();
+      const o = b.ratings && b.ratings.overall;
+      return { id: Number(b.id), username: b.username, country: b.country, ranking: num(b.ranking), dev: o ? num(o.deviation) : null, pro: !!Number(b.professional),
+        points: num(b.points), sos: num(b.sos), sodos: num(b.sodos), net: num(b.net_points), trank: Number(b.rank) || 0,
+        dq: !!Number(b.disqualified), resigned: !!Number(b.resigned), eliminated: !!Number(b.eliminated) };
+    });
+    // the map is keyed by player id; give it the paged list's order (points, then tie-breaks) so nothing depends on the source
+    results.sort((a, b) => (b.points || 0) - (a.points || 0) || (b.sos || 0) - (a.sos || 0) || (b.sodos || 0) - (a.sodos || 0) || a.id - b.id);
+    return { count: results.length, next: null, all: true, results };
+  }
   function slimMoves(moves) { return (moves || []).map(m => [m[0], m[1], Math.round(Number(m[2]) || 0)]); }
   function slimClock(c) {
     if (!c) return null;
@@ -660,6 +680,33 @@ const OGS = (function () {
   const getTournament = (id, o) => api(`tournaments/${id}`, { tid: id, ...o, key: 't:' + id, slim: slimTournament, ttl: 5 * 60e3 });
   const getRounds = (id, o) => api(`tournaments/${id}/rounds`, { tid: id, ...o, key: 'r:' + id, slim: slimRounds, ttl: 5 * 60e3, timeout: 45000 });
   const getPlayersPage = (id, page, o) => api(`tournaments/${id}/players?page_size=100&page=${page}`, { tid: id, ...o, key: `p:${id}:${page}`, slim: slimPlayersPage, ttl: 10 * 60e3 });
+  const getPlayersAll = (id, o) => api(`tournaments/${id}/players/all`, { tid: id, ...o, key: `p:${id}:0`, slim: slimPlayersAll, ttl: 10 * 60e3, timeout: 60000 });
+  /* The tournament's whole player list. With the cache server: one bulk request (players/all), cached under p:<tid>:0. The bulk
+     endpoint answers from OGS's termination API, which sends no CORS header, so browser-only mode (and any failure, timeout or
+     unexpected shape of the bulk call) uses the paged list as before: p:<tid>:<page>, 100 per page. Paged records cached by older
+     versions keep working: inside the daily window the server answers the bulk request with 409 "use the pages" when it holds the
+     pages but no bulk record yet, so no OGS request is made just because the version changed. onPage(n) is called per page read. */
+  async function getPlayers(id, o = {}, onPages) {
+    if (CFG.cacheEndpoint && !o.pagedOnly) {
+      try {
+        const all = await getPlayersAll(id, o);
+        if (onPages) onPages(1, 1);
+        return { list: all.results, source: 'bulk' };
+      } catch (e) {
+        if (e && e.cancelled) throw e;
+      }
+    }
+    const first = await getPlayersPage(id, 1, o);
+    const pages = Math.ceil((first.count || 0) / 100);
+    if (onPages) onPages(1, Math.max(1, pages));
+    const rest = [];
+    for (let p = 2; p <= pages; p++) rest.push(getPlayersPage(id, p, o).then(x => { if (onPages) onPages(1, 0); return x; }));
+    const all = [first, ...(await Promise.all(rest))];
+    // pages are read at different moments and OGS's order is not stable between equal scores: keep each player once
+    const seen = new Set(), list = [];
+    for (const pg of all) for (const r of pg.results) if (!seen.has(r.id)) { seen.add(r.id); list.push(r); }
+    return { list, source: 'pages' };
+  }
   const getGame = (gid, o) => api(`games/${gid}`, { ...o, key: 'g:' + gid, slim: slimGame, ttlFn: d => (d.ended ? Infinity : 10 * 60e3) });
   const getFull = (pid, tid, o) => api(`players/${pid}/full`, { tid, ...o, key: `f:${pid}:${tid}`, slim: f => slimFull(f, tid), ttl: 10 * 60e3 });
 
@@ -1440,16 +1487,11 @@ const OGS = (function () {
     addWork(nRoundGames + pids.length + sampleN + 1 + 1); // finish + first players page
     planReady = true;
 
-    // players (paged, 100 per page max) — runs alongside prediction work
+    // players: one bulk request with the cache server, else paged (100 per page) — runs alongside prediction work
     const playersPromise = (async () => {
-      const first = await getPlayersPage(tid, 1, { priority: 2, ...C });
-      const pages = Math.ceil((first.count || 0) / 100);
-      addWork(Math.max(0, pages - 1));
-      bump(1);
-      const rest = [];
-      for (let p = 2; p <= pages; p++) rest.push(getPlayersPage(tid, p, { priority: 2, ...C }).then(x => { bump(1); return x; }));
-      const all = [first, ...(await Promise.all(rest))];
-      M.players = all.flatMap(p => p.results);
+      const got = await getPlayers(tid, { priority: 2, ...C }, (done, total) => { if (total > 1) addWork(total - 1); bump(done); });
+      M.players = got.list;
+      M.playersSource = got.source;
       for (const p of M.players) M.playersById.set(p.id, p);
       emit('players', M);
     })().catch(e => { if (!e.cancelled) { M.errors.push('Players: ' + e.message); emit('players', M); } });
@@ -1899,6 +1941,6 @@ const OGS = (function () {
     stats, listeners, dropQueued, gameWinner, boardPosition, activeBetween, wallForActive, gameClockState, roundDashboard, playersGoneDashboard, packHistory, histIdxAt, rankDistribution, rankColumns, rankSummary, rankGames, rankTable, RK_DEFAULTS, ratingUrls, ratingStatus, pullRatings, pullPlayerRating, predict, predictAnalog, buildPool, vacPolicy, ASSUME, BACKTEST, DAY, YEAR, HOUR, Cancelled,
     refreshState, refreshNow, markRefreshed, forgetOpenData,
     configure, configureFromPage, detectServer, pageDirUrl, resourceUrl, cacheReady, cacheGet, cacheSet, cacheGetMany, cacheStats, cacheClear, pickEvictions,
-    startFill, startServerSync, refreshPrediction, refreshPredictionAsync, predictionGate, predWorkerSource, predItem, predWorkerStats: () => ({ ...PRED.stats, lastCost: PRED.lastCost, worker: PRED.stats.worker, failed: PRED.failed }), attachGame, gameInventory, slimGame, localParts };
+    startFill, startServerSync, refreshPrediction, refreshPredictionAsync, predictionGate, predWorkerSource, predItem, predWorkerStats: () => ({ ...PRED.stats, lastCost: PRED.lastCost, worker: PRED.stats.worker, failed: PRED.failed }), attachGame, gameInventory, slimGame, slimPlayersPage, slimPlayersAll, getPlayers, localParts };
 })();
 if (typeof module !== 'undefined') module.exports = OGS;

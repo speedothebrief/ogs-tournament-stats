@@ -77,8 +77,19 @@ function createRatings({ store, limiter, dataDir, workers = 4, saveEvery = 20, m
     try { return JSON.parse(await fsp.readFile(path.join(dir, tid + '.json'), 'utf8')); } catch (e) { return null; }
   }
 
-  /* player ids of the tournament, in the players list's own order, from the cached player pages (fetched if missing) */
+  /* player ids of the tournament, from the cached player list (fetched if missing): the bulk list (p:<tid>:0, 1.5.0) when there is one
+     or it can be fetched, else the pages, in the players list's own order */
   async function listPlayerIds(tid) {
+    const bulkKey = 'p:' + tid + ':0';
+    let bulk = null;
+    if (await store.has(bulkKey)) { const rec = await store.get(bulkKey, { peek: true }); if (rec && rec.d) bulk = rec.d; }
+    else if (!(await store.has('p:' + tid + ':1'))) {
+      try { bulk = await limiter.fetchPath('tournaments/' + tid + '/players/all', { priority: 1 }); await store.put(bulkKey, bulk); } catch (e) { bulk = null; }
+    }
+    if (bulk && typeof bulk === 'object' && !Array.isArray(bulk)) {
+      const ids = Object.values(bulk).filter(v => v && intId(v.id)).sort((a, b) => (Number(b.points) || 0) - (Number(a.points) || 0) || intId(a.id) - intId(b.id)).map(v => intId(v.id)); // the pages' order: points first
+      if (ids.length) return ids.slice(0, maxPlayers);
+    }
     const get = async (page) => {
       const key = 'p:' + tid + ':' + page;
       if (await store.has(key)) { const rec = await store.get(key, { peek: true }); if (rec && rec.d) return rec.d; } // any age: the player list is refreshed by the tournament's daily cycle
