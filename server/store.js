@@ -30,7 +30,7 @@ function pickEvictions(entries, totalBytes, cap, incomingBytes, keepKey) {
 }
 
 function isSafeKey(key) {
-  return typeof key === 'string' && /^[tgrpf]:[0-9]+(?::[0-9]+)?$/.test(key);
+  return typeof key === 'string' && /^[tgrpfh]:[0-9]+(?::[0-9]+)?$/.test(key);
 }
 
 function fileName(key) {
@@ -45,9 +45,13 @@ function isFinishedGame(key, d) {
   return false;
 }
 
+// Rating histories (key h:<playerId>, added in 1.3.0). Past rows never change; new games only append. A week is plenty.
+const HISTORY_TTL = (Number(process.env.HISTORY_TTL_HOURS) > 0 ? Number(process.env.HISTORY_TTL_HOURS) : 24 * 7) * 3600e3;
+
 function ttlFor(key, d) {
   if (key && key.startsWith('g:') && isFinishedGame(key, d)) return Infinity;
   if (key && (key.startsWith('t:') || key.startsWith('r:'))) return 5 * 60e3;
+  if (key && key.startsWith('h:')) return HISTORY_TTL;
   return 10 * 60e3;
 }
 

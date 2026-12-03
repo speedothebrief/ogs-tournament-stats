@@ -11,6 +11,18 @@ const OGS = (function () {
   const num = x => { const n = Number(x); return Number.isFinite(n) ? n : null; };
   const intId = x => { const n = parseInt(x, 10); return Number.isFinite(n) && n > 0 ? n : null; };
   function ratingToRank(r) { return Math.log(Math.min(6000, Math.max(100, r)) / 525) * 23.15; }
+  /* The inverse: the rating that corresponds to a rank (used for McMahon bars and rank gridlines on rating-based plots).
+     Same constants as OGS's own src/lib/rank_utils.ts (A = 525, C = 23.15): rank_to_rating(r) = A * exp(r / C). Exact inverse of ratingToRank
+     for ratings in [100, 6000] (ranks about -38.4 .. 56.4); outside that range ratingToRank clamps, so it cannot be inverted. */
+  function rankToRating(k) { return 525 * Math.exp(k / 23.15); }
+  /* OGS's bounded_rank: the `ranking` field of the OGS API is the rank clamped to [25k, 9d] = [5, 38] (MinRank / MaxRank in rank_utils.ts). ratingToRank is the unclamped
+     value (what OGS's own client uses for the rating graph); ratings below ~652 or above ~2709 therefore read 5 / 38 in the API. */
+  function boundedRank(k) { return Math.min(38, Math.max(5, k)); }
+  /* Rank with a tenth of a rank, exactly as OGS prints it (rankString(r, true)): kyu = ceil((30-r)*10)/10, dan = floor((r-29)*10)/10, e.g. 18.97 -> "11.1k", 30.2 -> "1.2d" */
+  function rankTenths(k) {
+    if (k == null || !Number.isFinite(k)) return '?';
+    return k < 30 ? (Math.ceil((30 - k) * 10) / 10).toFixed(1) + 'k' : (Math.floor((k - 29) * 10) / 10).toFixed(1) + 'd';
+  }
   /* OGS rank label (same rules as online-go.com src/lib/rank_utils.ts rankString): whole kyu/dan, '?' if provisional */
   function rankLabel(ranking, opts = {}) {
     if (ranking == null || !Number.isFinite(ranking)) return '?';
@@ -1573,6 +1585,133 @@ const OGS = (function () {
     return out;
   }
 
+  /* ---------- rating histories: rank over time ----------
+     The cache server hands us each player's rating history as compact rows [ended(unix s), rating, deviation,
+     opponentRating, outcome, handicap] (oldest first; rating is the rating AFTER that game; outcome 1 won, 0 lost,
+     -1 = account's initial rating). packHistory() turns them into typed arrays, so 2,000+ players cost a few MB and
+     nothing per point is an object. Rank = OGS's formula ratingToRank (exact: it reproduces the `ranking` OGS
+     reports for 2,205 of 2,230 players of tournament 59567 to 1e-6; the other 25 sit on the tournament's rank limits). */
+  function packHistory(id, rows, fetched) {
+    const n = rows.length;
+    const H = { id, n, f: fetched || 0, t: new Uint32Array(n), r: new Float32Array(n), k: new Float32Array(n), d: new Float32Array(n), o: new Int16Array(n), w: new Int8Array(n), h: new Int8Array(n), band: null };
+    for (let i = 0; i < n; i++) {
+      const x = rows[i];
+      H.t[i] = x[0]; H.r[i] = x[1]; H.k[i] = ratingToRank(x[1]); H.d[i] = x[2]; H.o[i] = x[3] || 0;
+      H.w[i] = x[4] === 1 ? 1 : x[4] === 0 ? 0 : x[4] < 0 ? -1 : 2; // 2 = anything in between (a draw)
+      H.h[i] = x[5] || 0;
+    }
+    return H;
+  }
+  /* index of the last row at or before tSec (-1 when the player had no rating yet) */
+  function histIdxAt(H, tSec) {
+    let lo = 0, hi = H.n - 1, ans = -1;
+    while (lo <= hi) { const m = (lo + hi) >> 1; if (H.t[m] <= tSec) { ans = m; lo = m + 1; } else hi = m - 1; }
+    return ans;
+  }
+  /* How many players have each whole rank (bin = floor of rank: 0 = 30k … 29 = 1k, 30 = 1d …; the last bin takes everything above)
+     at each of the sorted times (unix seconds). A player counts from their first rated game on. */
+  function rankDistribution(hists, times, nb = 42) {
+    const nt = times.length, P = hists.length;
+    const counts = new Uint16Array(nt * nb), n = new Uint16Array(nt), tmp = new Float32Array(nt * Math.max(1, P));
+    for (const H of hists) {
+      let j = -1;
+      for (let ti = 0; ti < nt; ti++) {
+        const t = times[ti];
+        while (j + 1 < H.n && H.t[j + 1] <= t) j++;
+        if (j < 0) continue;
+        const k = H.k[j]; let b = Math.floor(k); b = b < 0 ? 0 : b >= nb ? nb - 1 : b;
+        counts[ti * nb + b]++; tmp[ti * P + n[ti]] = k; n[ti]++;
+      }
+    }
+    const q10 = new Float32Array(nt), med = new Float32Array(nt), q90 = new Float32Array(nt);
+    for (let ti = 0; ti < nt; ti++) {
+      const m = n[ti]; if (!m) continue;
+      const a = tmp.subarray(ti * P, ti * P + m); a.sort();
+      q10[ti] = a[Math.floor(0.1 * (m - 1))]; med[ti] = a[Math.floor(0.5 * (m - 1))]; q90[ti] = a[Math.floor(0.9 * (m - 1))];
+    }
+    return { nt, nb, times, counts, n, q10, med, q90 };
+  }
+  /* Per pixel column: lowest/highest rank (and the ±deviation band) the player had in that column's time span.
+     The rating is a step function, so a column with no new game carries the previous value across. */
+  function rankColumns(H, t0, t1, cols) {
+    if (!H.band) {
+      H.band = { lo: new Float32Array(H.n), hi: new Float32Array(H.n) };
+      for (let i = 0; i < H.n; i++) { H.band.lo[i] = ratingToRank(H.r[i] - H.d[i]); H.band.hi[i] = ratingToRank(H.r[i] + H.d[i]); }
+    }
+    const lo = new Float32Array(cols), hi = new Float32Array(cols), blo = new Float32Array(cols), bhi = new Float32Array(cols), has = new Uint8Array(cols);
+    let prev = histIdxAt(H, t0);
+    for (let c = 0; c < cols; c++) {
+      const tb = t0 + (t1 - t0) * (c + 1) / cols;
+      const end = histIdxAt(H, tb);
+      if (end < 0) continue;
+      const from = prev >= 0 ? prev : 0;
+      let a = 1e9, b = -1e9, ba = 1e9, bb = -1e9;
+      for (let i = from; i <= end; i++) {
+        const k = H.k[i]; if (k < a) a = k; if (k > b) b = k;
+        const x = H.band.lo[i], y = H.band.hi[i]; if (x < ba) ba = x; if (y > bb) bb = y;
+      }
+      lo[c] = a; hi[c] = b; blo[c] = ba; bhi[c] = bb; has[c] = 1; prev = end;
+    }
+    return { lo, hi, blo, bhi, has };
+  }
+  /* ---- neutral per-player rank summary around a reference date T (normally the tournament's start) ----
+     rank at T, rank P.windowDays days earlier, rank at the end (tournament end, or now), the changes between them (positive = rank rose),
+     and games / losses in the window before T and from T to the end. Nothing is scored or judged. */
+  const RK_DEFAULTS = { windowDays: 60 };
+  function rankSummary(H, Tms, endMs, P) {
+    const W = (P && P.windowDays != null ? P.windowDays : RK_DEFAULTS.windowDays) * 86400, T = Tms / 1000;
+    const iT = histIdxAt(H, T); if (iT < 0) return null;
+    const iW = histIdxAt(H, T - W), iE = Math.max(iT, histIdxAt(H, (endMs == null ? Tms : endMs) / 1000));
+    let gn = 0, gl = 0, dn = 0, dl = 0;
+    for (let i = iW + 1; i <= iT; i++) { const w = H.w[i]; if (w < 0) continue; gn++; if (w === 0) gl++; }
+    for (let i = iT + 1; i <= iE; i++) { const w = H.w[i]; if (w < 0) continue; dn++; if (w === 0) dl++; }
+    const kStart = H.k[iT], kBefore = iW >= 0 ? H.k[iW] : null, kEnd = H.k[iE];
+    return { id: H.id, kStart, kBefore, changeBefore: kBefore == null ? null : kStart - kBefore, kEnd, changeDuring: kEnd - kStart, gn, gl, dn, dl, dev: H.d[iT], settling: H.d[iT] >= 160, rows: H.n };
+  }
+  /* the rated games in the window before T, for the drill-down list */
+  function rankGames(H, Tms, P) {
+    const W = (P && P.windowDays != null ? P.windowDays : RK_DEFAULTS.windowDays) * 86400, T = Tms / 1000, iT = histIdxAt(H, T), iW = histIdxAt(H, T - W), out = [];
+    for (let i = iW + 1; i <= iT; i++) {
+      if (H.w[i] < 0) continue;
+      out.push({ t: H.t[i] * 1000, won: H.w[i] === 1, drew: H.w[i] === 2, before: i > 0 ? H.k[i - 1] : H.k[i], after: H.k[i], oppK: H.o[i] > 0 ? ratingToRank(H.o[i]) : null, handicap: H.h[i] });
+    }
+    return out;
+  }
+  function rankTable(hists, Tms, endMs, P) {
+    const rows = [];
+    for (const H of hists) { const s = rankSummary(H, Tms, endMs, P); if (s) rows.push(s); }
+    const med = a => { const v = a.filter(x => x != null).sort((x, y) => x - y); return v.length ? v[Math.floor(0.5 * (v.length - 1))] : null; };
+    return { rows, field: { n: rows.length, medianBefore: med(rows.map(r => r.changeBefore)), medianDuring: med(rows.map(r => r.changeDuring)) } };
+  }
+  /* ---- fetching them from the cache server (rating histories cannot be fetched from a browser: OGS sends no CORS headers for them) ---- */
+  function ratingUrls(tid) {
+    const st = CFG.statusEndpoint; if (!st) return null;
+    const base = (st.endsWith('/') ? st : st + '/') + tid + '/ratings';
+    return { status: base + '/status', start: base + '/start', list: base };
+  }
+  async function ratingStatus(tid, opt = {}) {
+    const u = ratingUrls(tid); if (!u) return null;
+    try { const r = await fetch(opt.start ? u.start : u.status, opt.start ? { method: 'POST' } : undefined); return r.ok || r.status === 202 ? await r.json() : null; } catch (e) { return null; }
+  }
+  /* Pull every history the server has so far into M.hist (Map id → packed arrays). Resumable through M.histSeq. */
+  async function pullRatings(M, opt = {}) {
+    const u = ratingUrls(M.tid); if (!u) return 0;
+    if (!M.hist) { M.hist = new Map(); M.histSeq = 0; M.histVer = 0; }
+    let added = 0;
+    for (let guard = 0; guard < 400; guard++) {
+      if (opt.isCancelled && opt.isCancelled()) break;
+      const r = await fetch(u.list + '?since=' + M.histSeq + '&limit=250');
+      if (!r.ok) break;
+      const j = await r.json();
+      if (j.seq < M.histSeq) { M.histSeq = 0; continue; } // server order was rebuilt: start over (replaces entries)
+      for (const it of j.items || []) { M.hist.set(it.id, packHistory(it.id, it.rows, it.f)); added++; }
+      M.histSeq = j.next; M.histVer++;
+      if (opt.onBatch) opt.onBatch(M.hist.size, j.total);
+      if (j.next >= j.seq) break;
+    }
+    return added;
+  }
+
   /* ---------- go board replay for thumbnails ---------- */
   function boardPosition(g, upto) {
     const W = g.width || 19, H = g.height || 19;
@@ -1599,8 +1738,8 @@ const OGS = (function () {
     return { W, H, b, last };
   }
 
-  return { esc, num, intId, rankLabel, ratingToRank, rankFromRatings, fmtDur, fmtDate, fmtInt, quantile, median, parseResult, analyze, getGame, getFull,
-    stats, listeners, dropQueued, gameWinner, boardPosition, activeBetween, wallForActive, gameClockState, roundDashboard, playersGoneDashboard, predict, predictAnalog, buildPool, vacPolicy, ASSUME, BACKTEST, DAY, YEAR, HOUR, Cancelled,
+  return { esc, num, intId, rankLabel, ratingToRank, rankToRating, rankTenths, boundedRank, rankFromRatings, fmtDur, fmtDate, fmtInt, quantile, median, parseResult, analyze, getGame, getFull,
+    stats, listeners, dropQueued, gameWinner, boardPosition, activeBetween, wallForActive, gameClockState, roundDashboard, playersGoneDashboard, packHistory, histIdxAt, rankDistribution, rankColumns, rankSummary, rankGames, rankTable, RK_DEFAULTS, ratingUrls, ratingStatus, pullRatings, predict, predictAnalog, buildPool, vacPolicy, ASSUME, BACKTEST, DAY, YEAR, HOUR, Cancelled,
     configure, configureFromPage, detectServer, pageDirUrl, resourceUrl, cacheReady, cacheGet, cacheSet, cacheGetMany, cacheStats, cacheClear, pickEvictions,
     startFill, startServerSync, refreshPrediction, refreshPredictionAsync, predictionGate, predWorkerSource, predItem, predWorkerStats: () => ({ ...PRED.stats, lastCost: PRED.lastCost, worker: PRED.stats.worker, failed: PRED.failed }), attachGame, gameInventory, slimGame, localParts };
 })();

@@ -1,6 +1,7 @@
   /* ---------- player journey ---------- */
   function selectPlayer(pid) {
     S.sel = pid;
+    rkFollow(pid);
     renderPlayer(pid);
     renderStandTable();
     renderVisuals();

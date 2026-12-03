@@ -1,6 +1,8 @@
 'use strict';
 
 const OGS_API = 'https://online-go.com/api/v1/';
+// Rating histories are not in the JSON API: OGS serves them as tab-separated text from the termination API.
+const OGS_TERM = 'https://online-go.com/termination-api/';
 const UA = 'ogs-tournament-stats/1.0 (self-hosted shared cache; +https://online-go.com)';
 
 function normalizeApiPath(p) {
@@ -42,6 +44,10 @@ function cacheKey(path) {
   if ((m = /^games\/(\d+)$/.exec(path))) return 'g:' + m[1];
   if ((m = /^players\/(\d+)\/full$/.exec(path))) return 'f:' + m[1];
   return null;
+}
+
+function ratingHistoryUrl(playerId) {
+  return OGS_TERM + 'player/' + Number(playerId) + '/v5-rating-history?speed=overall&size=0';
 }
 
 function tournamentIdFromPath(path) {
@@ -95,29 +101,31 @@ function createLimiter(opts = {}) {
     }
   }
 
-  async function fetchJson(url, timeout) {
+  // asText: the body is returned as a string (rating histories); otherwise it is parsed as JSON.
+  async function fetchJson(url, timeout, asText) {
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), timeout);
     try {
       const res = await fetch(url, {
         signal: ctl.signal,
-        headers: { Accept: 'application/json', 'User-Agent': UA },
+        headers: { Accept: asText ? 'text/plain, */*' : 'application/json', 'User-Agent': UA },
         redirect: 'manual'
       });
-      // Refuse to follow a redirect off the OGS API
+      // Refuse to follow a redirect off the OGS API (or, for text, the OGS termination API)
       if (res.status >= 300 && res.status < 400) {
         const loc = res.headers.get('location') || '';
         const abs = new URL(loc, url);
-        if (!abs.href.startsWith(OGS_API)) {
+        if (!(abs.href.startsWith(OGS_API) || (asText && abs.href.startsWith(OGS_TERM)))) {
           const e = new Error('Refused redirect away from the OGS API');
           e.status = 502;
           throw e;
         }
-        return fetchJson(abs.href, timeout);
+        return fetchJson(abs.href, timeout, asText);
       }
       const text = await res.text();
       let body = null;
-      if (text) { try { body = JSON.parse(text); } catch (e) { body = null; } }
+      if (asText) body = text;
+      else if (text) { try { body = JSON.parse(text); } catch (e) { body = null; } }
       return { status: res.status, ok: res.ok, body };
     } finally { clearTimeout(timer); }
   }
@@ -125,7 +133,7 @@ function createLimiter(opts = {}) {
   async function run(item) {
     try {
       let r;
-      try { r = await fetchJson(item.url, item.timeout); }
+      try { r = await fetchJson(item.url, item.timeout, item.text); }
       catch (e) {
         item.tries++;
         if (item.tries <= 2) { item.seq = ++L.seq; L.queue.push(item); return; }
@@ -161,9 +169,9 @@ function createLimiter(opts = {}) {
     }
   }
 
-  function enqueue(url, { priority = 5, timeout = 20000 } = {}) {
+  function enqueue(url, { priority = 5, timeout = 20000, text = false } = {}) {
     return new Promise((resolve, reject) => {
-      L.queue.push({ url, priority, timeout, resolve, reject, tries: 0, seq: ++L.seq });
+      L.queue.push({ url, priority, timeout, text, resolve, reject, tries: 0, seq: ++L.seq });
       pump();
     });
   }
@@ -184,6 +192,21 @@ function createLimiter(opts = {}) {
     return p;
   }
 
+  /* One player's whole rating history (TSV text), through the same polite queue as everything else.
+     Only this one URL shape is ever requested: a numeric player id, speed=overall, size=0 (= all rows). */
+  function fetchRatingHistory(playerId, opts = {}) {
+    const id = Number(playerId);
+    if (!Number.isInteger(id) || id <= 0) {
+      const e = new Error('Bad player id'); e.status = 400; return Promise.reject(e);
+    }
+    const key = 'h:' + id;
+    if (inflight.has(key)) return inflight.get(key);
+    const p = enqueue(ratingHistoryUrl(id), { priority: opts.priority == null ? 7 : opts.priority, timeout: opts.timeout || 30000, text: true })
+      .finally(() => inflight.delete(key));
+    inflight.set(key, p);
+    return p;
+  }
+
   function stats() {
     return {
       queued: L.queue.length,
@@ -197,7 +220,7 @@ function createLimiter(opts = {}) {
     };
   }
 
-  return { fetchPath, enqueue, stats, inflight };
+  return { fetchPath, fetchRatingHistory, enqueue, stats, inflight };
 }
 
-module.exports = { normalizeApiPath, cacheKey, tournamentIdFromPath, createLimiter, OGS_API };
+module.exports = { normalizeApiPath, cacheKey, tournamentIdFromPath, createLimiter, ratingHistoryUrl, OGS_API, OGS_TERM };

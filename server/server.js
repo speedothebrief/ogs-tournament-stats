@@ -8,6 +8,7 @@ const path = require('path');
 const { createStore } = require('./store');
 const { normalizeApiPath, cacheKey, createLimiter } = require('./ogs');
 const { createCrawler } = require('./crawl');
+const { createRatings } = require('./ratings');
 
 const PORT = Number(process.env.PORT) > 0 ? Number(process.env.PORT) : 8787;
 const DATA_DIR = process.env.DATA_DIR || '/data';
@@ -80,6 +81,7 @@ function log(...a) { console.log(new Date().toISOString(), ...a); }
 const store = createStore(DATA_DIR, { cap: CACHE_CAP });
 const limiter = createLimiter();
 const crawler = createCrawler({ store, limiter, dataDir: DATA_DIR });
+const ratings = createRatings({ store, limiter, dataDir: DATA_DIR, log });
 
 function send(res, status, body, headers) {
   const json = typeof body === 'string' ? body : JSON.stringify(body);
@@ -201,6 +203,21 @@ async function handleGames(req, res, tid, url) {
   }
 }
 
+async function handleRatings(req, res, tid, what, url) {
+  try {
+    if (what === 'start') {
+      if (req.method !== 'POST') return send(res, 405, { error: 'Use POST to start the rating-history crawl' });
+      const job = await ratings.start(tid);
+      return send(res, 202, await ratings.getStatus(job.tid));
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { error: 'Only GET is allowed' });
+    if (what === 'status') return send(res, 200, await ratings.getStatus(tid));
+    send(res, 200, await ratings.list(tid, url.searchParams.get('since'), url.searchParams.get('limit')));
+  } catch (e) {
+    send(res, e.status || 500, { error: e.message || 'ratings error' });
+  }
+}
+
 function handleEvents(req, res, tid) {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
@@ -259,6 +276,8 @@ const server = http.createServer(async (req, res) => {
       if (req.method !== 'GET') return send(res, 405, { error: 'Only GET is allowed' });
       return handleEvents(req, res, mEvents[1]);
     }
+    const mRatings = p.match(/^\/api\/tournaments\/(\d+)\/ratings(?:\/(status|start))?$/);
+    if (mRatings) return handleRatings(req, res, mRatings[1], mRatings[2] || 'list', url);
     const mGames = p.match(/^\/api\/tournaments\/(\d+)\/games$/);
     if (mGames) {
       if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { error: 'Only GET is allowed' });
@@ -284,19 +303,21 @@ async function main() {
   await fsp.mkdir(DATA_DIR, { recursive: true });
   await store.ready();
   const n = await crawler.resumeAll();
+  const nr = await ratings.resumeAll();
   server.listen(PORT, '0.0.0.0', () => {
     const st = store.stats();
     log('listening on ' + PORT);
     log('data dir', DATA_DIR, 'cap', st.cap, 'objects', st.count, 'bytes', st.bytes);
     log('static dir', STATIC_DIR);
     if (BASE_PATH) log('base path', BASE_PATH);
+    if (nr) log('resumed', nr, 'rating-history crawl' + (nr === 1 ? '' : 's'));
     if (n) log('resumed', n, 'tournament crawl' + (n === 1 ? '' : 's'));
   });
 }
 
 function shutdown(sig) {
   log('shutdown', sig);
-  crawler.shutdown().finally(() => {
+  Promise.all([crawler.shutdown(), ratings.shutdown()]).finally(() => {
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 3000).unref();
   });
@@ -308,4 +329,4 @@ if (require.main === module) {
   main().catch(e => { console.error(e); process.exit(1); });
 }
 
-module.exports = { server, store, limiter, crawler, main, PORT, DATA_DIR, CACHE_CAP, BASE_PATH, normalizePrefix, routePath, prefixesFor };
+module.exports = { server, store, limiter, crawler, ratings, main, PORT, DATA_DIR, CACHE_CAP, BASE_PATH, normalizePrefix, routePath, prefixesFor };

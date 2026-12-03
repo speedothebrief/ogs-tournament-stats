@@ -4,7 +4,7 @@
   if (typeof document === 'undefined') return;
   const { esc, fmtDur, fmtDate, fmtInt, rankLabel, parseResult, DAY } = OGS;
   const $ = id => document.getElementById(id);
-  const S = { gen: 0, M: null, sel: null, playerTok: 0, roundSel: null, standFilter: '', standLimit: 300, holdAll: false, roundFilter: '', records: null, modalTok: 0, dashRound: null, dashMemo: null };
+  const S = { gen: 0, M: null, sel: null, playerTok: 0, roundSel: null, standFilter: '', standLimit: 300, holdAll: false, roundFilter: '', records: null, modalTok: 0, dashRound: null, dashMemo: null, rk: null };
   const TYPE = { s_mcmahon: 'Simultaneous McMahon', mcmahon: 'McMahon', roundrobin: 'Round Robin', s_elimination: 'Simultaneous Elimination', s_title: 'Title Tournament', swiss: 'Swiss', elimination: 'Single Elimination', double_elimination: 'Double Elimination', opengotha: 'OpenGotha' };
   const isCur = gen => gen === S.gen;
   const plink = (id, name) => `<a href="#" data-player="${Number(id)}">${esc(name)}</a>`;
@@ -256,7 +256,7 @@
     if (!id) { setStatus('Enter a tournament ID (e.g. 59567) or an online-go.com/tournament/… URL.', 'error'); return; }
     const gen = ++S.gen;
     OGS.dropQueued(() => true);
-    Object.assign(S, { M: null, sel: null, roundSel: null, standFilter: '', holdAll: false, roundFilter: '', records: null, standLimit: 300, dashRound: null, dashMemo: null });
+    Object.assign(S, { M: null, sel: null, roundSel: null, standFilter: '', holdAll: false, roundFilter: '', records: null, standLimit: 300, dashRound: null, dashMemo: null, rk: null });
     S.playerTok++;
     setHash(id);
     startLoading(gen);
@@ -264,6 +264,7 @@
     try { await OGS.detectServer(); } catch (e) {}
     try { await OGS.cacheReady(); } catch (e) {}
     $('app').classList.remove('hidden');
+    { const rkEl = $('sec-rank'); if (rkEl) { rkEl.classList.add('hidden'); rkEl.innerHTML = ''; } }
     for (const [sec, title] of [['sec-predict', 'Next round'], ['sec-rounds', 'Rounds'], ['sec-standings', 'Standings'], ['sec-visuals', 'Highlights &amp; visuals'], ['sec-trophies', 'Trophies']])
       $(sec).innerHTML = `<h2>${title}</h2><div class="muted">Loading…</div>`;
     $('sec-player').innerHTML = '<h2>Player journey</h2><div class="muted">Pick a player in the standings (or in any table) to see their journey through this tournament.</div>';
@@ -287,7 +288,7 @@
           if (stage === 'roundinfo') renderRounds();
           if (stage === 'players') { renderStandings(); renderRounds(); renderDash(); renderVisuals(); renderTrophies(); renderOverview(); if (S.sel) renderPlayer(S.sel); }
           if (stage === 'prediction') { renderPrediction(); renderRounds(); renderDash(); renderVisuals(); renderTrophies(); }
-          if (stage === 'done') { renderOverview(); renderDash(); renderVisuals(); renderTrophies(); }
+          if (stage === 'done') { renderOverview(); renderDash(); renderVisuals(); renderTrophies(); rkInit(gen); }
         }
       });
       if (isCur(gen)) {
