@@ -104,17 +104,26 @@ function createRatings({ store, limiter, dataDir, workers = 4, saveEvery = 20, m
     job.order = order; job.have = order.length;
   }
 
-  async function fetchOne(job, id) {
-    let text;
-    try { text = await limiter.fetchRatingHistory(id, { priority: 7 }); }
-    catch (e) {
-      if (e && e.status === 404) text = ''; // unknown player / no history: store an empty one so it is not asked again
-      else throw e;
-    }
-    const d = compactHistory(id, text);
-    await store.put('h:' + id, d);
-    return d;
+  /* One history fetch per player at a time: the full crawl and a single-player request (the Player view) share it, so a player is never asked twice. */
+  const inflight = new Map();
+  function fetchHistory(id, priority) {
+    let p = inflight.get(id);
+    if (p) return p;
+    p = (async () => {
+      let text;
+      try { text = await limiter.fetchRatingHistory(id, { priority }); }
+      catch (e) {
+        if (e && e.status === 404) text = ''; // unknown player / no history: store an empty one so it is not asked again
+        else throw e;
+      }
+      const d = compactHistory(id, text);
+      await store.put('h:' + id, d);
+      return d;
+    })().finally(() => inflight.delete(id));
+    inflight.set(id, p);
+    return p;
   }
+  function fetchOne(job, id) { return fetchHistory(id, 7); }
 
   async function run(job) {
     job.state = 'running'; job.error = null;
@@ -205,6 +214,31 @@ function createRatings({ store, limiter, dataDir, workers = 4, saveEvery = 20, m
     return { tid, since: s, next: s + slice.length, seq: job.order.length, total: job.ids.length, state: job.state, items };
   }
 
+  /* ---- one player's history, on demand (v1.4.3: the Player view) ----
+     Works with or without a full crawl. Only players of this tournament are served (the id list comes from the crawl job if there is one,
+     else from the cached player pages), so this is not an open proxy for OGS rating histories. A cached fresh history is returned
+     without any OGS request; otherwise it is fetched at the front of the shared queue (priority 0; the crawl uses 7). */
+  const memberSets = new Map();
+  async function isMember(tid, pid) {
+    const job = await getJob(tid);
+    if (job.ids.length) return job.ids.includes(pid);
+    let m = memberSets.get(tid);
+    if (!m) { m = new Set(await listPlayerIds(tid)); memberSets.set(tid, m); setTimeout(() => memberSets.delete(tid), 10 * 60e3).unref(); }
+    return m.has(pid);
+  }
+  async function one(tid, pid) {
+    tid = intId(tid); pid = intId(pid);
+    if (!tid || !pid) throw Object.assign(new Error('Invalid tournament or player id'), { status: 400 });
+    if (!(await isMember(tid, pid))) throw Object.assign(new Error('That player is not in this tournament'), { status: 404 });
+    let rec = (await store.hasFresh('h:' + pid)) ? await store.get('h:' + pid, { peek: true }) : null;
+    let d = rec && rec.d && Array.isArray(rec.d.rows) ? rec.d : null, cached = !!d;
+    if (!d) {
+      try { d = await fetchHistory(pid, 0); }
+      catch (e) { throw Object.assign(new Error('Could not fetch the rating history: ' + ((e && e.message) || e)), { status: 502 }); }
+    }
+    return { tid, id: pid, f: d.f, n: d.rows.length, rows: d.rows, cached };
+  }
+
   async function resumeAll() {
     let names = [];
     try { names = await fsp.readdir(dir); } catch (e) { return 0; }
@@ -224,7 +258,7 @@ function createRatings({ store, limiter, dataDir, workers = 4, saveEvery = 20, m
     await Promise.race([Promise.all(ps), new Promise(r => setTimeout(r, 2000))]);
   }
 
-  return { start, getStatus, list, resumeAll, shutdown, getJob };
+  return { start, getStatus, list, one, resumeAll, shutdown, getJob };
 }
 
 module.exports = { createRatings, parseHistoryTsv, compactHistory };

@@ -1,7 +1,6 @@
   /* ---------- player journey ---------- */
   function selectPlayer(pid) {
     S.sel = pid;
-    rkFollow(pid);
     renderPlayer(pid);
     renderStandTable();
     renderVisuals();
@@ -29,6 +28,7 @@
         <div class="stat"><div class="stat-label">Open games</div><div class="stat-value">${r ? r.o : 0}</div></div>
         <div class="stat"><div class="stat-label">Status</div><div class="stat-value" style="font-size:1rem">${p && p.dq ? 'Disqualified' : p && p.resigned ? 'Withdrew' : p && p.eliminated ? 'Eliminated' : 'Active'}</div></div>
       </div>`;
+    s += rkPlayerHtml();
     if (r) {
       s += `<h3>Results by round</h3><div class="scroll" style="max-height:340px"><table><thead><tr><th>Round</th><th>W–L</th><th>Games (click a result for the board)</th></tr></thead><tbody>`;
       for (const rd of M.rounds) {
@@ -43,6 +43,7 @@
     s += `<h3>Open games and when they might end</h3><div id="pOngoing" class="small muted">${r && r.o ? 'Loading…' : 'No open games.'}</div>`;
     s += `<h3>Game stats</h3><div id="pGames" class="small muted">Loading this player's games…</div>`;
     el.innerHTML = s;
+    rkPlayerMount(pid);
     if (r && r.o) loadPlayerOngoing(pid, tok, gen);
     loadPlayerGames(pid, tok, gen);
   }

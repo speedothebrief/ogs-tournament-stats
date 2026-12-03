@@ -17,8 +17,8 @@ const page = p => ({ count: N, next: null, results: IDS.slice((p - 1) * 100, p *
     return {
       calls,
       async fetchPath(p) { calls.pages++; const m = /page=(\d+)/.exec(p); return page(Number(m[1])); },
-      async fetchRatingHistory(id) {
-        calls.hist.set(id, (calls.hist.get(id) || 0) + 1);
+      async fetchRatingHistory(id, o) {
+        calls.hist.set(id, (calls.hist.get(id) || 0) + 1); (calls.prio = calls.prio || new Map()).set(id, o && o.priority);
         if (opts.delay) await sleep(opts.delay);
         if (id === 1007) throw Object.assign(new Error('HTTP 500'), { status: 500 });
         if (id === 1009) throw Object.assign(new Error('HTTP 404'), { status: 404 });
@@ -71,6 +71,25 @@ const page = p => ({ count: N, next: null, results: IDS.slice((p - 1) * 100, p *
     let twice = 0; for (const [id, c] of lim2.calls.hist) if (lim1.calls.hist.has(id) && (await store.hasFresh('h:' + id)) && c > 0 && id !== 1007 && id !== 1011) { /* fetched in run 1 AND run 2 */ if (lim1.calls.hist.get(id) && lim2.calls.hist.get(id)) twice++; }
     ok(twice <= 4, 'ids in flight at the stop may repeat (<= workers), nothing else did: ' + twice);
     ok(haveAtStop >= 60 && lim2.calls.hist.size <= N - haveAtStop + 4, `second run fetched ${lim2.calls.hist.size} of the ${N - haveAtStop} missing`);
+  }
+  // 2b. one player's history on demand (v1.4.3): works without a crawl, front of the queue, shared with the crawl, members only
+  {
+    const dir = path.join(tmp, 'one'); const store = createStore(dir); await store.ready();
+    const lim = mkLimiter({ delay: 30 }); const R = createRatings({ store, limiter: lim, dataDir: dir, workers: 4, saveEvery: 5 });
+    const [a, b] = await Promise.all([R.one(5, 1020), R.one(5, 1020)]);
+    ok(lim.calls.hist.get(1020) === 1, 'two parallel requests for one player cost one OGS request: ' + lim.calls.hist.get(1020));
+    ok(a.id === 1020 && a.n === 2 && a.rows[1][1] === 2520.5 && a.cached === false && b.rows.length === 2, 'rows returned: ' + JSON.stringify(a).slice(0, 120));
+    ok(lim.calls.prio.get(1020) === 0, 'single-player fetch goes to the front of the queue (priority 0): ' + lim.calls.prio.get(1020));
+    const c = await R.one(5, 1020); ok(c.cached === true && lim.calls.hist.get(1020) === 1, 'second ask is served from the store, no OGS request');
+    ok((await store.get('h:1020', { peek: true })).d.n === 2, 'stored under the same h:<id> key as the crawl uses');
+    ok((await R.getStatus(5)).state === 'idle', 'asking for one player does not start the crawl');
+    let err = null; try { await R.one(5, 424242); } catch (e) { err = e; } ok(err && err.status === 404 && !lim.calls.hist.has(424242), 'a player outside the tournament: 404, no OGS request');
+    err = null; try { await R.one(5, 'x'); } catch (e) { err = e; } ok(err && err.status === 400, 'bad id: 400');
+    err = null; try { await R.one(5, 1007); } catch (e) { err = e; } ok(err && err.status === 502 && /Could not fetch/.test(err.message), 'OGS failure: 502 with a readable message');
+    // the crawl that follows does not ask again for the one already cached
+    await R.start(5); await waitFor(async () => (await R.getStatus(5)).state !== 'running');
+    ok(lim.calls.hist.get(1020) === 1, 'the full crawl reuses the on-demand history (still one request for it)');
+    const st = await R.getStatus(5); ok(st.have === N - 1, 'and counts it: ' + st.have);
   }
   // 3. a rate-limited text request waits and retries (real limiter, stubbed fetch)
   {

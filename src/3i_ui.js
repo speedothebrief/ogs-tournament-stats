@@ -1,4 +1,4 @@
-  /* ---------- rank history: field rank distribution over time and a per-player rank plot ----------
+  /* ---------- rank history: the field's rank distribution over time (its own card) and one player's rank plot (in the Player view, v1.4.3) ----------
      Data: each player's rating history, collected by the cache server (OGS gives it as a text file that browsers may not fetch
      directly, so this card needs the server). All maths lives in the engine (OGS.rankDistribution, OGS.rankColumns,
      OGS.rankSummary); this file only draws. Histories are typed arrays; canvases are drawn from per-pixel-column summaries and
@@ -7,7 +7,7 @@
   const RK_PLOT_RANGES = [['Tournament + window before', 't'], ['1 year before → end', '1y'], ['All time', 'all']];
   const RK_C = { bg: '#141c28', grid: '#2d3a4d', text: '#8b9bb4', accent: '#58a6ff', amber: '#d29922', green: '#3fb950', red: '#f85149', violet: '#bc8cff', white: '#e6edf3' };
   const rkNew = () => ({ gen: S.gen, status: null, pulling: false, polling: false, range: 3, selT: null, player: null, plotRange: 't', params: Object.assign({}, OGS.RK_DEFAULTS), refT: null,
-    tFilter: '', sort: 'rank', sortDir: -1, limit: 100, built: false, distMemo: null, tblMemo: null, histVer: -1, timer: 0, lastCols: null });
+    built: false, distMemo: null, tblMemo: null, histVer: -1, timer: 0, lastCols: null, perr: null });
   const rkOK = () => S.rk && S.rk.gen === S.gen;
   const rkDay = OGS.DAY;
   function rkRef(M) { return S.rk.refT || (M.t && (M.t.timeStart || M.t.started)) || null; }
@@ -115,20 +115,12 @@
         <input type="range" id="rkSlider" min="0" max="100" value="0" style="width:100%" aria-label="Selected date">
         <div class="legend small" style="margin:2px 0 6px"><span><i style="background:${RK_C.accent}"></i>players (brighter = more)</span><span><i style="background:${RK_C.amber}"></i>median rank</span><span><i style="background:${RK_C.white}"></i>10th–90th percentile</span><span><i style="background:${RK_C.green}"></i>tournament start</span><span><i style="background:${RK_C.violet}"></i>McMahon bars</span></div>
         <div id="rkHist"></div>
-        <h3>One player's rank over time</h3>
-        <div class="rk-bar"><div class="search-wrap" style="flex:1;min-width:220px;margin:0"><input class="search-box" id="rkSearch" placeholder="Search a player in this tournament…" autocomplete="off"></div><div id="rkPlotRange" class="round-chips"></div></div>
-        <div id="rkSug" class="rk-sug"></div>
-        <div id="rkPlotHead" class="small" style="margin:6px 0"></div>
-        <div class="rk-wrap" id="rkPlotWrap"><canvas id="rkPlot" role="img" aria-label="Rank of the selected player over time"></canvas><div id="rkTip" class="rk-tip hidden"></div></div>
-        <div class="legend small" style="margin:2px 0 6px"><span><i style="background:${RK_C.accent}"></i>rank (band = ± rating deviation)</span><span><i style="background:${RK_C.red}"></i>lost game</span><span><i style="background:${RK_C.green}"></i>tournament start</span><span><i style="background:#8b9bb4"></i>round starts</span><span><i style="background:${RK_C.amber}"></i>window before the start</span></div>
-        <h3>Ranks around the start</h3>
+        <h3>Change since the start, across the field</h3>
         <div id="rkExplain" class="muted small"></div>
         <div class="rk-params"><label class="rk-f" title="How many days before the reference date to compare with">Days before start <input type="number" data-rkp-param="windowDays" value="${P.windowDays}" step="1" min="1"></label>
           <label class="rk-f" title="Defaults to the tournament's scheduled start. OGS does not publish when each player registered, so type a different date if you know one">Reference date <input type="date" id="rkRefDate"></label><button type="button" class="secondary" data-rkact="reset">Reset</button></div>
         <div id="rkSummary" class="small" style="margin:8px 0"></div>
-        <div class="rk-bar"><div class="search-wrap" style="flex:1;min-width:200px;margin:0"><input class="search-box" id="rkFilter" placeholder="Filter the table by name…" autocomplete="off"></div></div>
-        <div id="rkTable" class="scroll" style="margin-top:8px"></div>
-        <div id="rkDrill"></div>
+        <div class="muted small" style="margin-top:8px">For one player's rank over time, with the same dates and reference, click their name anywhere on this page: the plot is in that player's stats (<a href="#sec-player">Player</a>).</div>
       </div>`;
     const ri = $('rkRefDate'); const r0 = rkRef(M); if (ri && r0) ri.value = new Date(r0).toISOString().slice(0, 10);
     rkBindEvents();
@@ -138,19 +130,15 @@
     const el = $('sec-rank');
     if (!el._rkBound) { el._rkBound = true; rkBindCard(el); }
     rkBindCanvases();
-    if (!window._rkResize) { window._rkResize = true; window.addEventListener('resize', () => { const rk = S.rk; if (!rk) return; clearTimeout(rk.rz); rk.rz = setTimeout(() => { if (rkOK() && S.M && S.M.hist && S.M.hist.size) { rkRenderDist(); rkRenderPlot(); } }, 150); }); }
+    if (!window._rkResize) { window._rkResize = true; window.addEventListener('resize', () => { const rk = S.rk; if (!rk) return; clearTimeout(rk.rz); rk.rz = setTimeout(() => { if (rkOK() && S.M && S.M.hist && S.M.hist.size) { rkRenderDist(); } rkRenderPlot(); }, 150); }); }
   }
   function rkBindCard(el) {
     el.addEventListener('click', e => {
-      const a = e.target.closest('[data-rkact],[data-rkrange],[data-rkdate],[data-rkprange],[data-rkp],[data-rksort],[data-rkmore]'); if (!a) return;
+      const a = e.target.closest('[data-rkact],[data-rkrange],[data-rkdate]'); if (!a) return;
       if (a.dataset.rkact === 'start') { rkStart(); return; }
-      if (a.dataset.rkact === 'reset') { S.rk.params = Object.assign({}, OGS.SB_DEFAULTS); S.rk.refT = null; el.querySelectorAll('[data-rkp-param]').forEach(i => { i.value = S.rk.params[i.dataset.rkpParam]; }); const r0 = rkRef(S.M); if (r0) $('rkRefDate').value = new Date(r0).toISOString().slice(0, 10); S.rk.selT = null; rkRender(true); return; }
+      if (a.dataset.rkact === 'reset') { S.rk.params = Object.assign({}, OGS.RK_DEFAULTS); S.rk.refT = null; el.querySelectorAll('[data-rkp-param]').forEach(i => { i.value = S.rk.params[i.dataset.rkpParam]; }); const r0 = rkRef(S.M); if (r0) $('rkRefDate').value = new Date(r0).toISOString().slice(0, 10); S.rk.selT = null; rkRender(true); return; }
       if (a.hasAttribute('data-rkrange')) { S.rk.range = Number(a.dataset.rkrange); S.rk.distMemo = null; rkRender(); return; }
       if (a.hasAttribute('data-rkdate')) { S.rk.selT = Number(a.dataset.rkdate); rkRenderDist(); return; }
-      if (a.hasAttribute('data-rkprange')) { S.rk.plotRange = a.dataset.rkprange; rkRenderPlot(); return; }
-      if (a.hasAttribute('data-rksort')) { const k = a.dataset.rksort; if (S.rk.sort === k) S.rk.sortDir = -S.rk.sortDir; else { S.rk.sort = k; S.rk.sortDir = -1; } rkRenderTable(); return; }
-      if (a.hasAttribute('data-rkmore')) { S.rk.limit += 200; rkRenderTable(); return; }
-      if (a.hasAttribute('data-rkp')) { e.preventDefault(); rkSelect(Number(a.dataset.rkp), true); }
     });
     el.addEventListener('change', e => {
       const t = e.target;
@@ -160,8 +148,6 @@
     el.addEventListener('input', e => {
       const t = e.target;
       if (t.id === 'rkSlider') { const d = S.rk.distMemo; if (d) { S.rk.selT = d.times[Number(t.value)] * 1000; rkRenderDist(true); } }
-      else if (t.id === 'rkSearch') { syncSearchClear(t); rkSuggest(t.value); }
-      else if (t.id === 'rkFilter') { S.rk.tFilter = t.value.trim().toLowerCase(); S.rk.limit = 100; rkRenderTable(); }
     });
   }
   function rkBindCanvases() {
@@ -170,9 +156,6 @@
     heat.addEventListener('pointerdown', ev => { drag = true; heat.setPointerCapture(ev.pointerId); pickT(ev); });
     heat.addEventListener('pointermove', ev => { if (drag) pickT(ev); });
     heat.addEventListener('pointerup', () => { drag = false; });
-    const plot = $('rkPlot');
-    plot.addEventListener('pointermove', ev => rkTip(ev));
-    plot.addEventListener('pointerleave', () => { $('rkTip').classList.add('hidden'); });
   }
 
   /* ---------- redraw scheduling ---------- */
@@ -187,7 +170,7 @@
     $('rkBody').classList.toggle('hidden', !n);
     if (!n) return;
     if (force || rk.histVer !== M.histVer) { rk.histVer = M.histVer; rk.distMemo = null; rk.tblMemo = null; }
-    rkRenderDist(); rkRenderPlot(); rkRenderTable();
+    rkRenderDist(); rkRenderAround(); rkRenderPlot(); rkRenderDrill(); // the plot is only drawn when a player is open in the Player view
   }
 
   /* ---------- 1. field distribution over time ---------- */
@@ -267,21 +250,6 @@
   }
 
   /* ---------- 2. one player's rank over time ---------- */
-  function rkSuggest(q) {
-    const M = S.M, box = $('rkSug'); q = (q || '').trim().toLowerCase();
-    if (!q || !M.players) { box.innerHTML = ''; return; }
-    const hits = [];
-    for (const p of M.players) { const u = String(p.username).toLowerCase(); const i = u.indexOf(q); if (i >= 0) hits.push([i, u.length, p]); }
-    hits.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-    box.innerHTML = hits.slice(0, 8).map(([, , p]) => `<span class="round-chip${M.hist && M.hist.has(p.id) ? '' : ' muted'}" data-rkp="${Number(p.id)}">${esc(p.username)}${M.hist && M.hist.has(p.id) ? '' : ' · no history yet'}</span>`).join('') || '<span class="muted small">No player of this tournament matches.</span>';
-  }
-  function rkSelect(pid, scroll) {
-    const rk = S.rk, M = S.M; if (!rk || !M || !rk.built) return;
-    rk.player = pid; const p = M.playersById.get(pid);
-    const inp = $('rkSearch'); if (inp && p) { inp.value = p.username; syncSearchClear(inp); } $('rkSug').innerHTML = '';
-    rkRenderPlot(); rkRenderDrill();
-    if (scroll) $('rkPlotWrap').scrollIntoView({ behavior: 'smooth', block: 'center' });
-  }
   function rkPlotSpan(M, H) {
     const ref = rkRef(M) || (M.now || Date.now()), W = S.rk.params.windowDays, end = Math.max(rkEnd(M), ref + 7 * rkDay);
     if (S.rk.plotRange === 'all') return [Math.min(H.n ? H.t[0] * 1000 : ref - 365 * rkDay, ref - 30 * rkDay), M.now || Date.now()];
@@ -289,15 +257,21 @@
     return [ref - Math.max(W, 14) * rkDay * 1.15, end];
   }
   function rkRenderPlot() {
-    const M = S.M, rk = S.rk; if (!M || !rk || !rk.built) return;
-    $('rkPlotRange').innerHTML = RK_PLOT_RANGES.map(([l, k]) => `<span class="round-chip${rk.plotRange === k ? ' active' : ''}" data-rkprange="${k}">${l}</span>`).join('');
-    const H = rk.player != null && M.hist ? M.hist.get(rk.player) : null, p = M.playersById.get(rk.player);
-    const cv = rkCanvas('rkPlot', 300);
-    if (!H || !cv) {
-      $('rkPlotHead').innerHTML = rk.player != null && p ? `<span class="muted">${esc(p.username)}: no rating history loaded${M.hist && M.hist.size ? ' (not collected yet, or OGS has none)' : ''}.</span>` : '<span class="muted">Pick a player above, or click a name in the table below, in the standings, or anywhere else in the page.</span>';
-      if (cv) { cv.g.fillStyle = RK_C.text; cv.g.textAlign = 'center'; cv.g.fillText('No player selected', cv.w / 2, cv.h / 2); }
-      rk.plotState = null; return;
+    const M = S.M, rk = S.rk; if (!M || !rk || !$('rkPlot') || rk.player == null) return;
+    const pid = rk.player, H = rkHistOf(M, pid), p = M.playersById.get(pid), name = p ? p.username : '#' + pid;
+    const st = $('rkPStatus'), body = $('rkPBody');
+    if (!H || !H.n) {
+      body.classList.add('hidden'); rk.plotState = null;
+      st.innerHTML = H ? `<span class="muted">OGS has no rated games on record for ${esc(name)}.</span>`
+        : rk.perr && rk.perr.pid === pid ? `<div class="error small">Could not load ${esc(name)}'s rating history: ${esc(rk.perr.msg)}.</div><button type="button" class="secondary" data-rkretry="1">Try again</button>`
+        : `<span class="muted">Loading ${esc(name)}'s rating history from the cache server… (a single small request, ahead of any crawl in progress)</span>`;
+      const rb = st.querySelector('[data-rkretry]'); if (rb) rb.addEventListener('click', () => rkPlayerMount(pid, true));
+      return;
     }
+    st.innerHTML = ''; body.classList.remove('hidden');
+    $('rkPlotRange').innerHTML = RK_PLOT_RANGES.map(([l, k]) => `<span class="round-chip${rk.plotRange === k ? ' active' : ''}" data-rkprange="${k}">${l}</span>`).join('');
+    const cv = rkCanvas('rkPlot', 300);
+    if (!cv) return;
     const { g, w, h } = cv, l = 48, r = 52, t = 10, b = 24, pw = w - l - r, ph = h - t - b;
     const [t0, t1] = rkPlotSpan(M, H), ref = rkRef(M), P = rk.params, bars = rkBars(M);
     const cols = Math.max(50, Math.floor(pw)), C = OGS.rankColumns(H, t0 / 1000, t1 / 1000, cols);
@@ -340,8 +314,14 @@
     const s = ref ? OGS.rankSummary(H, ref, endMs, P) : null;
     const sp = M.playersById.get(H.id);
     rk.plotState.stats = s;
-    const chg = v => v == null ? '—' : (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(2);
-    $('rkPlotHead').innerHTML = `<b>${sp ? esc(sp.username) : '#' + Number(H.id)}</b> · ${fmtInt(H.n)} rated games on record${s ? ` · rank at the start <b>${esc(rkLbl(s.kStart))}</b>${s.kBefore != null ? ` · ${P.windowDays} days earlier ${esc(rkLbl(s.kBefore))} (change ${chg(s.changeBefore)})` : ''} · ${M.t.ended ? 'at the end' : 'latest'} ${esc(rkLbl(s.kEnd))} (change since start ${chg(s.changeDuring)}) · games in the ${P.windowDays} days before the start: ${s.gn} (${s.gl} lost)` : ' · no rating before the reference date'}${sp ? ` · <a href="https://online-go.com/player/${Number(H.id)}" target="_blank" rel="noopener">OGS profile ↗</a>` : ''}`;
+    const box = (lab, val, sub) => `<div class="stat"><div class="stat-label">${lab}</div><div class="stat-value" style="font-size:1.15rem">${val}</div>${sub ? `<div class="stat-sub">${sub}</div>` : ''}</div>`;
+    $('rkPSum').innerHTML = s ? [
+      box('Rank at the start', esc(rkLbl(s.kStart)) + (s.settling ? ' <span class="badge b-mut" title="rating deviation 160 or more: OGS shows this rank as provisional">provisional</span>' : ''), esc(rkDate(ref))),
+      box(P.windowDays + ' days earlier', s.kBefore == null ? '—' : esc(rkLbl(s.kBefore)), s.kBefore == null ? 'no rating then' : 'change ' + chgHtml(s.changeBefore)),
+      box(M.t.ended ? 'Rank at the end' : 'Latest rank', esc(rkLbl(s.kEnd)), 'change since the start ' + chgHtml(s.changeDuring)),
+      box('Games before the start', s.gn + ' <span class="muted small">(' + s.gl + ' lost)</span>', 'rated, in the ' + P.windowDays + ' days before'),
+      box('Games since the start', s.dn + ' <span class="muted small">(' + s.dl + ' lost)</span>', 'rated, ' + (M.t.ended ? 'to the end' : 'to now'))
+    ].join('') : `<div class="muted small">No rating before the reference date (${esc(ref ? rkDate(ref) : '—')}), so there is no rank at the start to compare with. ${fmtInt(H.n)} rated games on record.</div>`;
   }
   function rkTip(ev) {
     const ps = S.rk.plotState, tip = $('rkTip'); if (!ps) { tip.classList.add('hidden'); return; }
@@ -357,7 +337,7 @@
     const wrapW = c.parentElement.clientWidth; tip.style.left = Math.min(wrapW - 250, Math.max(4, x + 12)) + 'px'; tip.style.top = '12px';
   }
 
-  /* ---------- 3. the table: neutral columns, no scores ---------- */
+  /* ---------- 3. field-wide summary around the reference date (the per-player table moved to the Player view in 1.4.3) ---------- */
   function rkTable(M) {
     const rk = S.rk, ref = rkRef(M); if (!ref) return null;
     const end = rkEnd(M), key = [ref, end, JSON.stringify(rk.params), M.histVer].join('|');
@@ -366,39 +346,51 @@
     rk.tblMemo = res; return res;
   }
   const chgHtml = v => v == null ? '—' : `<span style="color:${v > 0.005 ? RK_C.green : v < -0.005 ? RK_C.red : 'inherit'}">${(v >= 0 ? '+' : '−') + Math.abs(v).toFixed(2)}</span>`;
-  function rkRenderTable() {
-    const M = S.M, rk = S.rk; if (!M || !M.hist || !M.hist.size) return;
+  function rkRenderAround() {
+    const M = S.M, rk = S.rk; if (!M || !M.hist || !M.hist.size || !$('rkSummary')) return;
     const res = rkTable(M), P = rk.params;
     const ex = $('rkExplain');
-    if (!res) { ex.textContent = 'This tournament has no start date yet, so there is nothing to compare against.'; $('rkTable').innerHTML = ''; $('rkSummary').innerHTML = ''; return; }
-    ex.innerHTML = `Reference date: <b>${esc(rkDate(res.ref))}</b> ${rk.refT ? '(chosen by you)' : (M.t.timeStart ? '(the tournament\'s scheduled start)' : '(the time it started)')}. OGS does not say when each player registered, so everyone is compared at this date. "Change" is in ranks (positive = rank rose). The "end" columns use ${M.t.ended ? 'the tournament\'s end' : 'today'} (${esc(rkDate(res.end))}).`;
+    if (!res) { ex.textContent = 'This tournament has no start date yet, so there is nothing to compare against.'; $('rkSummary').innerHTML = ''; return; }
+    ex.innerHTML = `Reference date: <b>${esc(rkDate(res.ref))}</b> ${rk.refT ? '(chosen by you)' : (M.t.timeStart ? '(the tournament\'s scheduled start)' : '(the time it started)')}. OGS does not say when each player registered, so everyone is compared at this date. "Change" is in ranks (positive = rank rose). The latest-rank figures use ${M.t.ended ? 'the tournament\'s end' : 'today'} (${esc(rkDate(res.end))}).`;
     const f = res.field, fmtMed = v => v == null ? '—' : (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(2);
     $('rkSummary').innerHTML = `<b>${fmtInt(f.n)}</b> of ${fmtInt(M.hist.size)} players have a rating at the reference date. Median change in the ${P.windowDays} days before the start: <b>${fmtMed(f.medianBefore)}</b> ranks; median change from the start to ${M.t.ended ? 'the end' : 'today'}: <b>${fmtMed(f.medianDuring)}</b>.${M.hist.size < (M.playersById ? M.playersById.size : 0) ? ` <span class="muted">(Histories still being collected: ${fmtInt(M.hist.size)} of ${fmtInt(M.playersById.size)}.)</span>` : ''}`;
-    const nameOf = id => { const p = M.playersById.get(id); return p ? p.username : '#' + id; };
-    let rows = res.rows;
-    if (rk.tFilter) rows = rows.filter(r => nameOf(r.id).toLowerCase().includes(rk.tFilter));
-    const key = rk.sort, dir = rk.sortDir, nz = v => v == null ? -1e9 : v;
-    const val = { name: r => nameOf(r.id).toLowerCase(), rank: r => r.kStart, before: r => nz(r.kBefore), cb: r => nz(r.changeBefore), end: r => r.kEnd, cd: r => r.changeDuring, gn: r => r.gn, gl: r => r.gl, dn: r => r.dn, dl: r => r.dl }[key] || (r => r.kStart);
-    rows = rows.slice().sort((a, b) => { const x = val(a), y = val(b); return (x < y ? -1 : x > y ? 1 : 0) * dir || (a.id - b.id); });
-    const shown = rows.slice(0, rk.limit);
-    const th = (k, l, tt) => `<th data-rksort="${k}" style="cursor:pointer" title="${esc(tt || 'Sort')}">${l}${rk.sort === k ? (rk.sortDir < 0 ? ' ▾' : ' ▴') : ''}</th>`;
-    const endWord = M.t.ended ? 'End' : 'Latest';
-    let s = `<table><thead><tr>${th('name', 'Player')}${th('rank', 'Rank at start')}${th('before', P.windowDays + ' d before')}${th('cb', 'Change before')}${th('end', endWord + ' rank')}${th('cd', 'Change since start')}${th('gn', 'Games before', 'Rated games in the window before the start')}${th('gl', 'Lost before')}${th('dn', 'Games since', 'Rated games from the start on')}${th('dl', 'Lost since')}</tr></thead><tbody>`;
-    for (const r of shown) {
-      s += `<tr class="clickable${rk.player === r.id ? ' sel' : ''}" data-rkp="${Number(r.id)}"><td>${esc(nameOf(r.id))}</td><td>${esc(rkLbl(r.kStart))}${r.settling ? ' <span class="badge b-mut" title="rating deviation 160 or more: OGS shows this rank as provisional">provisional</span>' : ''}</td><td>${r.kBefore == null ? '—' : esc(rankLabel(r.kBefore))}</td><td>${chgHtml(r.changeBefore)}</td><td>${esc(rankLabel(r.kEnd))}</td><td>${chgHtml(r.changeDuring)}</td><td>${r.gn}</td><td>${r.gl}</td><td>${r.dn}</td><td>${r.dl}</td></tr>`;
-    }
-    s += '</tbody></table>';
-    if (!shown.length) s = '<div class="muted" style="padding:10px">No players match.</div>';
-    else if (rows.length > shown.length) s += `<div style="padding:8px"><button type="button" class="secondary" data-rkmore="1">Show ${Math.min(200, rows.length - shown.length)} more (${fmtInt(rows.length - shown.length)} not shown)</button></div>`;
-    $('rkTable').innerHTML = s;
-    rkRenderDrill();
   }
+  function rkHistOf(M, pid) { return pid == null ? null : (M.hist && M.hist.get(pid)) || (M.histOne && M.histOne.get(pid)) || null; }
   function rkRenderDrill() {
-    const M = S.M, rk = S.rk, el = $('rkDrill'); if (!el || !M || !M.hist) return;
-    const H = rk.player != null ? M.hist.get(rk.player) : null, ref = rkRef(M);
-    if (!H || !ref) { el.innerHTML = ''; return; }
+    const M = S.M, rk = S.rk, el = $('rkDrill'); if (!el || !M) return;
+    const H = rkHistOf(M, rk.player), ref = rkRef(M);
+    if (!H || !H.n || !ref) { el.innerHTML = ''; return; }
     const L = OGS.rankGames(H, ref, rk.params), p = M.playersById.get(H.id);
-    el.innerHTML = `<h3 style="margin-top:14px">${esc(p ? p.username : '#' + H.id)}: rated games in the ${rk.params.windowDays} days before ${esc(rkDate(ref))}</h3>` + (L.length ? `<div class="scroll" style="max-height:260px"><table><thead><tr><th>Date</th><th>Result</th><th>Rank before</th><th>Opponent</th><th>Handicap</th><th>Rank after</th></tr></thead><tbody>${L.slice().reverse().slice(0, 200).map(x => `<tr><td>${esc(rkDate(x.t))}</td><td>${x.drew ? 'draw' : x.won ? 'won' : 'lost'}</td><td>${esc(rkLbl(x.before))}</td><td>${x.oppK == null ? '—' : esc(rankLabel(x.oppK))}</td><td>${x.handicap || 'even'}</td><td>${esc(rkLbl(x.after))}</td></tr>`).join('')}</tbody></table></div>` : '<div class="muted small">No rated games in that window.</div>');
+    el.innerHTML = `<h4 style="margin:12px 0 6px">Rated games in the ${rk.params.windowDays} days before ${esc(rkDate(ref))}</h4>` + (L.length ? `<div class="scroll" style="max-height:260px"><table><thead><tr><th>Date</th><th>Result</th><th>Rank before</th><th>Opponent</th><th>Handicap</th><th>Rank after</th></tr></thead><tbody>${L.slice().reverse().slice(0, 200).map(x => `<tr><td>${esc(rkDate(x.t))}</td><td>${x.drew ? 'draw' : x.won ? 'won' : 'lost'}</td><td>${esc(rkLbl(x.before))}</td><td>${x.oppK == null ? '—' : esc(rankLabel(x.oppK))}</td><td>${x.handicap || 'even'}</td><td>${esc(rkLbl(x.after))}</td></tr>`).join('')}</tbody></table></div>` : '<div class="muted small">No rated games in that window.</div>');
   }
-  /* other places in the page that select a player (standings, leaderboard, …) also point this card's plot at them */
-  function rkFollow(pid) { if (S.rk && S.rk.built && rkOK()) { S.rk.player = pid; const p = S.M && S.M.playersById.get(pid); const inp = $('rkSearch'); if (inp && p) { inp.value = p.username; syncSearchClear(inp); } if (S.M.hist && S.M.hist.size) { rkRenderPlot(); rkRenderDrill(); } } }
+
+  /* ---------- 4. one player's rank history, inside the Player view ---------- */
+  function rkPlayerHtml() { // skeleton: renderPlayer puts it into the selected player's stats; rkPlayerMount fills it
+    return `<h3>Rank history</h3><div id="pRank">
+      <div id="rkPStatus" class="small"></div>
+      <div id="rkPBody" class="hidden">
+        <div id="rkPSum" class="stats-grid" style="margin-bottom:10px"></div>
+        <div class="rk-bar"><div id="rkPlotRange" class="round-chips"></div></div>
+        <div class="rk-wrap" id="rkPlotWrap"><canvas id="rkPlot" role="img" aria-label="Rank of this player over time"></canvas><div id="rkTip" class="rk-tip hidden"></div></div>
+        <div class="legend small" style="margin:2px 0 6px"><span><i style="background:${RK_C.accent}"></i>rank (band = ± rating deviation)</span><span><i style="background:${RK_C.red}"></i>lost game</span><span><i style="background:${RK_C.green}"></i>tournament start</span><span><i style="background:#8b9bb4"></i>round starts</span><span><i style="background:${RK_C.amber}"></i>window before the start</span>${S.M && rkBars(S.M) ? `<span><i style="background:${RK_C.violet}"></i>McMahon bars</span>` : ''}</div>
+        <div class="muted small">Rank from OGS's rating after every rated game (same formula and dates as the Rank history card; right-hand axis = rating). The reference date and the days-before window are set in the <a href="#sec-rank">Rank history</a> card.</div>
+        <div id="rkDrill"></div>
+      </div></div>`;
+  }
+  const RK_NEEDS_SERVER = `<div class="assume"><b>Needs the cache server.</b> OGS publishes rating histories only as a text file that browsers are not allowed to fetch directly, so a player's rank history shows when the page is served by the cache server (Docker image / <code>server/</code>). Opened as a plain file, it cannot show it. Everything else on this page works as before.</div>`;
+  function rkPlayerMount(pid, force) { // called by renderPlayer after its HTML is in the page
+    const M = S.M; if (!M || !$('rkPlot')) return;
+    const gen = S.gen;
+    if (!rkOK()) S.rk = rkNew();
+    const rk = S.rk; rk.player = pid; if (force) rk.perr = null;
+    const root = $('pRank');
+    root.addEventListener('click', e => { const a = e.target.closest('[data-rkprange]'); if (a) { S.rk.plotRange = a.dataset.rkprange; rkRenderPlot(); } });
+    $('rkPlot').addEventListener('pointermove', ev => rkTip(ev));
+    $('rkPlot').addEventListener('pointerleave', () => { $('rkTip').classList.add('hidden'); });
+    if (!OGS.ratingUrls(M.tid)) { $('rkPStatus').innerHTML = RK_NEEDS_SERVER; return; }
+    if (rkHistOf(M, pid)) { rkRenderPlot(); rkRenderDrill(); return; }
+    if (rk.perr && rk.perr.pid === pid) { rkRenderPlot(); return; } // an earlier try failed: the Try again button retries (page redraws must not hammer the server)
+    rk.loading = pid; rkRenderPlot(); // shows "loading"
+    OGS.pullPlayerRating(M, pid).then(() => { if (rk.loading === pid) rk.loading = null; if (S.gen === gen && S.sel === pid && rkOK()) { rkRenderPlot(); rkRenderDrill(); } },
+      err => { if (rk.loading === pid) rk.loading = null; if (S.gen === gen && S.sel === pid && rkOK()) { rk.perr = { pid, msg: String((err && err.message) || err) }; rkRenderPlot(); } });
+  }

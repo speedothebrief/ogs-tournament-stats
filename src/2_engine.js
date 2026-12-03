@@ -1825,11 +1825,30 @@ const OGS = (function () {
   function ratingUrls(tid) {
     const st = CFG.statusEndpoint; if (!st) return null;
     const base = (st.endsWith('/') ? st : st + '/') + tid + '/ratings';
-    return { status: base + '/status', start: base + '/start', list: base };
+    return { status: base + '/status', start: base + '/start', list: base, one: base + '/player/' };
   }
   async function ratingStatus(tid, opt = {}) {
     const u = ratingUrls(tid); if (!u) return null;
     try { const r = await fetch(opt.start ? u.start : u.status, opt.start ? { method: 'POST' } : undefined); return r.ok || r.status === 202 ? await r.json() : null; } catch (e) { return null; }
+  }
+  /* One player's history, on demand (the Player view). The server returns it from its cache or fetches just that player at the front of
+     its queue, with or without a full crawl running. Kept in M.histOne (NOT in M.hist, which is the field-wide set the Rank history card
+     describes: one player must not look like a field). Resolves to the packed history, or throws with a readable message. */
+  function pullPlayerRating(M, pid, opt = {}) {
+    const u = ratingUrls(M.tid); if (!u) return Promise.reject(new Error('needs the cache server'));
+    if (!M.histOne) { M.histOne = new Map(); M.histOneP = new Map(); }
+    if (M.histOne.has(pid)) return Promise.resolve(M.histOne.get(pid));
+    if (M.histOneP.has(pid)) return M.histOneP.get(pid);
+    const p = (async () => {
+      const r = await fetch(u.one + pid);
+      if (!r.ok) { let m = 'HTTP ' + r.status; try { const j = await r.json(); if (j && j.error) m = j.error; } catch (e) {} throw new Error(m); }
+      const j = await r.json();
+      const H = packHistory(j.id, j.rows, j.f);
+      M.histOne.set(pid, H);
+      return H;
+    })().finally(() => M.histOneP.delete(pid));
+    M.histOneP.set(pid, p);
+    return p;
   }
   /* Pull every history the server has so far into M.hist (Map id → packed arrays). Resumable through M.histSeq. */
   async function pullRatings(M, opt = {}) {
@@ -1877,7 +1896,7 @@ const OGS = (function () {
   }
 
   return { esc, num, intId, rankLabel, ratingToRank, rankToRating, rankTenths, boundedRank, rankFromRatings, fmtDur, fmtDate, fmtInt, quantile, median, parseResult, analyze, getGame, getFull,
-    stats, listeners, dropQueued, gameWinner, boardPosition, activeBetween, wallForActive, gameClockState, roundDashboard, playersGoneDashboard, packHistory, histIdxAt, rankDistribution, rankColumns, rankSummary, rankGames, rankTable, RK_DEFAULTS, ratingUrls, ratingStatus, pullRatings, predict, predictAnalog, buildPool, vacPolicy, ASSUME, BACKTEST, DAY, YEAR, HOUR, Cancelled,
+    stats, listeners, dropQueued, gameWinner, boardPosition, activeBetween, wallForActive, gameClockState, roundDashboard, playersGoneDashboard, packHistory, histIdxAt, rankDistribution, rankColumns, rankSummary, rankGames, rankTable, RK_DEFAULTS, ratingUrls, ratingStatus, pullRatings, pullPlayerRating, predict, predictAnalog, buildPool, vacPolicy, ASSUME, BACKTEST, DAY, YEAR, HOUR, Cancelled,
     refreshState, refreshNow, markRefreshed, forgetOpenData,
     configure, configureFromPage, detectServer, pageDirUrl, resourceUrl, cacheReady, cacheGet, cacheSet, cacheGetMany, cacheStats, cacheClear, pickEvictions,
     startFill, startServerSync, refreshPrediction, refreshPredictionAsync, predictionGate, predWorkerSource, predItem, predWorkerStats: () => ({ ...PRED.stats, lastCost: PRED.lastCost, worker: PRED.stats.worker, failed: PRED.failed }), attachGame, gameInventory, slimGame, localParts };

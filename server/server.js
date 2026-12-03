@@ -198,6 +198,15 @@ async function handleGames(req, res, tid, url) {
   }
 }
 
+async function handleRatingOne(req, res, tid, pid) {
+  try {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { error: 'Only GET is allowed' });
+    send(res, 200, await ratings.one(tid, pid));
+  } catch (e) {
+    send(res, e.status || 500, { error: e.message || 'ratings error' });
+  }
+}
+
 async function handleRatings(req, res, tid, what, url) {
   try {
     if (what === 'start') {
@@ -288,6 +297,8 @@ const server = http.createServer(async (req, res) => {
       if (req.method !== 'GET') return send(res, 405, { error: 'Only GET is allowed' });
       return handleEvents(req, res, mEvents[1]);
     }
+    const mRatingOne = p.match(/^\/api\/tournaments\/(\d+)\/ratings\/player\/(\d+)$/);
+    if (mRatingOne) return handleRatingOne(req, res, mRatingOne[1], mRatingOne[2]);
     const mRatings = p.match(/^\/api\/tournaments\/(\d+)\/ratings(?:\/(status|start))?$/);
     if (mRatings) return handleRatings(req, res, mRatings[1], mRatings[2] || 'list', url);
     const mGames = p.match(/^\/api\/tournaments\/(\d+)\/games$/);
