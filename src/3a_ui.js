@@ -113,6 +113,68 @@
       el.innerHTML = where + ` Trophies, highlights and the round estimate update as they arrive.<div class="cache-bar"><div style="width:${pct}%"></div></div>`;
     }
   }
+  /* ---------- once-a-day refresh note ----------
+     Open games, the tournament status and the player list are fetched from OGS at most once per 24 h per tournament (the cache server applies the
+     rule; in browser-only mode this browser does). The note says whether this page shows cached data, how old it is and when the next refresh
+     is possible, and offers a deliberate "Refresh now" (needs 1 h since the last refresh). */
+  function rfSpan(ms) {
+    const m = Math.max(0, Math.floor(ms / 60000)), h = Math.floor(m / 60);
+    if (h >= 1) return h + 'h ' + (m % 60) + 'm';
+    return m >= 1 ? m + 'm' : 'less than a minute';
+  }
+  function rfNow(st) { return st.serverNow + (Date.now() - st.localAt); } // the server's clock, so a wrong clock on this computer does not matter
+  function rfText(st, loadStartLocal) {
+    const now = rfNow(st);
+    if (st.mode === 'refreshing') {
+      return `Fetching open games from OGS now${st.refreshedAt != null ? ` (the previous refresh was ${rfSpan(now - st.refreshedAt)} ago)` : ''}. ${st.source === 'server' ? 'The server keeps going if you leave this page.' : ''}`;
+    }
+    if (st.refreshedAt == null) return '';
+    const age = now - st.refreshedAt, next = st.nextAt - now;
+    const thisVisit = st.refreshedAt >= loadStartLocal + (st.serverNow - st.localAt) - 2000; // refreshed by this very page load
+    const head = thisVisit
+      ? `Open games refreshed from OGS ${age < 60000 ? 'just now' : rfSpan(age) + ' ago'}.`
+      : `<b>Cached data</b>, last refreshed ${rfSpan(age)} ago.`;
+    const tail = next > 0
+      ? ` Next refresh available in ${rfSpan(next)}; until then reloading this page shows the cached data and does not contact OGS for open games.`
+      : ' A refresh is due: the next time this tournament is opened it asks OGS for the open games again.';
+    return head + tail;
+  }
+  function rfPaint() {
+    const el = $('refreshNote'); if (!el) return;
+    const st = S.rf;
+    const txt = st && S.M ? rfText(st, S.loadStart || Date.now()) : '';
+    if (!txt) { el.classList.add('hidden'); el.innerHTML = ''; return; }
+    el.classList.remove('hidden');
+    let btn = '';
+    if (st.mode !== 'refreshing' && st.refreshedAt != null) {
+      const wait = st.forceAt - rfNow(st);
+      btn = wait <= 0
+        ? ` <button type="button" class="secondary rf-btn" id="rfBtn" title="Ask OGS for the latest state of the open games now, instead of waiting for the daily refresh">Refresh now (asks OGS)</button>`
+        : ` <span class="muted">“Refresh now” is available in ${esc(rfSpan(wait))}.</span>`;
+    }
+    const msg = S.rfMsg ? ` <span style="color:var(--warning);font-weight:600">${esc(S.rfMsg)}</span>` : '';
+    el.innerHTML = txt + btn + msg;
+    const b = $('rfBtn');
+    if (b) b.onclick = async () => {
+      b.disabled = true; b.textContent = 'Refreshing…';
+      try { await OGS.refreshNow(S.M); S.rfMsg = ''; load(); }
+      catch (e) { S.rfMsg = e && e.message ? e.message : 'Could not refresh'; if (e && e.status === 429 && st.minForceMs) st.forceAt = rfNow(st) + (e.retryAfterMs || st.minForceMs); rfPaint(); }
+    };
+  }
+  async function rfInit(gen) {
+    if (S.rfTimer) { clearInterval(S.rfTimer); S.rfTimer = null; }
+    S.rfMsg = '';
+    const st = await OGS.refreshState(S.M).catch(() => null);
+    if (!isCur(gen)) return;
+    S.rf = st; rfPaint();
+    if (!st) return;
+    S.rfTimer = setInterval(async () => {
+      if (!isCur(gen)) { clearInterval(S.rfTimer); S.rfTimer = null; return; }
+      if (S.rf && S.rf.mode === 'refreshing') { const n = await OGS.refreshState(S.M).catch(() => null); if (n && isCur(gen)) S.rf = n; }
+      rfPaint();
+    }, 15000);
+  }
+
   /* While games stream in, the visuals and trophies are redrawn at most every max(1.5 s, 8x the last redraw's own cost),
      coalesced, and each piece runs in its own task so the page stays responsive. The last update of a load is immediate. */
   let heavyTimer = 0, heavyLast = 0, heavyCost = 0, heavyBusy = false, heavyAgain = 0;
@@ -265,6 +327,8 @@
     try { await OGS.cacheReady(); } catch (e) {}
     $('app').classList.remove('hidden');
     { const rkEl = $('sec-rank'); if (rkEl) { rkEl.classList.add('hidden'); rkEl.innerHTML = ''; } }
+    if (S.rfTimer) { clearInterval(S.rfTimer); S.rfTimer = null; }
+    S.rf = null; rfPaint();
     for (const [sec, title] of [['sec-predict', 'Next round'], ['sec-rounds', 'Rounds'], ['sec-standings', 'Standings'], ['sec-visuals', 'Highlights &amp; visuals'], ['sec-trophies', 'Trophies']])
       $(sec).innerHTML = `<h2>${title}</h2><div class="muted">Loading…</div>`;
     $('sec-player').innerHTML = '<h2>Player journey</h2><div class="muted">Pick a player in the standings (or in any table) to see their journey through this tournament.</div>';
@@ -288,7 +352,7 @@
           if (stage === 'roundinfo') renderRounds();
           if (stage === 'players') { renderStandings(); renderRounds(); renderDash(); renderVisuals(); renderTrophies(); renderOverview(); if (S.sel) renderPlayer(S.sel); }
           if (stage === 'prediction') { renderPrediction(); renderRounds(); renderDash(); renderVisuals(); renderTrophies(); }
-          if (stage === 'done') { renderOverview(); renderDash(); renderVisuals(); renderTrophies(); rkInit(gen); }
+          if (stage === 'done') { renderOverview(); renderDash(); renderVisuals(); renderTrophies(); rkInit(gen); rfInit(gen); }
         }
       });
       if (isCur(gen)) {

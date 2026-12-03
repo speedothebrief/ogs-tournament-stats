@@ -9,14 +9,17 @@ function recBytes(rec) {
   try { return Buffer.byteLength(JSON.stringify(rec)); } catch (e) { return 0; }
 }
 
-function pickEvictions(entries, totalBytes, cap, incomingBytes, keepKey) {
-  const now = Date.now();
+/* graceMs: entries that expired less than this long ago are kept (stale-while-cached: the per-tournament refresh gate serves
+   records past their TTL for up to REFRESH_HOURS, so they must not be swept the moment the TTL passes). Under cap pressure the
+   oldest-used entries still go first, expired or not. */
+function pickEvictions(entries, totalBytes, cap, incomingBytes, keepKey, graceMs = 0, nowMs = Date.now()) {
+  const now = nowMs;
   let bytes = totalBytes;
   const del = [];
   const gone = new Set();
   for (const e of entries) {
     if (e.key === keepKey) continue;
-    if (e.exp && e.exp < now) { del.push(e.key); gone.add(e.key); bytes -= e.bytes || 0; }
+    if (e.exp && e.exp + graceMs < now) { del.push(e.key); gone.add(e.key); bytes -= e.bytes || 0; }
   }
   if (bytes + incomingBytes <= cap) return del;
   const rest = entries.filter(e => e.key !== keepKey && !gone.has(e.key)).sort((a, b) => (a.at || 0) - (b.at || 0));
@@ -63,8 +66,10 @@ async function writeAtomic(file, body) {
 
 function createStore(dataDir, opts = {}) {
   const cap = Number(opts.cap) > 0 ? Number(opts.cap) : 10 * 1024 * 1024 * 1024;
+  const clock = typeof opts.now === 'function' ? opts.now : Date.now; // injectable for tests
+  const graceMs = Number(opts.staleGraceMs) > 0 ? Number(opts.staleGraceMs) : 0;
   const kvDir = path.join(dataDir, 'kv');
-  const index = new Map(); // key -> { key, exp, at, bytes }
+  const index = new Map(); // key -> { key, exp, at, ts, bytes }  (ts = when the record was stored; `at` is also bumped by reads)
   let bytes = 0;
   let ready = null;
 
@@ -83,7 +88,7 @@ function createStore(dataDir, opts = {}) {
         const rec = JSON.parse(raw);
         if (!rec || !isSafeKey(rec.key)) continue;
         const b = Buffer.byteLength(raw);
-        index.set(rec.key, { key: rec.key, exp: rec.exp || 0, at: rec.at || 0, bytes: b });
+        index.set(rec.key, { key: rec.key, exp: rec.exp || 0, at: rec.at || 0, ts: rec.ts || rec.at || 0, bytes: b });
         bytes += b;
       } catch (e) {
         try { await fsp.unlink(file); } catch (err) {}
@@ -99,7 +104,7 @@ function createStore(dataDir, opts = {}) {
 
   function fileOf(key) { return path.join(kvDir, fileName(key)); }
 
-  function isFresh(meta, now = Date.now()) {
+  function isFresh(meta, now = clock()) {
     if (!meta) return false;
     if (!meta.exp) return true;
     return meta.exp > now;
@@ -107,7 +112,7 @@ function createStore(dataDir, opts = {}) {
 
   async function evict(incomingBytes, keepKey) {
     const entries = [...index.values()];
-    const keys = pickEvictions(entries, bytes, cap, incomingBytes, keepKey);
+    const keys = pickEvictions(entries, bytes, cap, incomingBytes, keepKey, graceMs, clock());
     for (const k of keys) await remove(k);
     return keys;
   }
@@ -126,7 +131,7 @@ function createStore(dataDir, opts = {}) {
     if (!isSafeKey(key)) return null;
     const meta = index.get(key);
     if (!meta) return null;
-    const now = Date.now();
+    const now = clock();
     if (!optsGet.peek && !isFresh(meta, now)) {
       await remove(key);
       return null;
@@ -155,11 +160,12 @@ function createStore(dataDir, opts = {}) {
     if (existing) {
       const prev = await get(key, { peek: true });
       if (prev && isFinishedGame(key, prev.d) && isFinishedGame(key, d)) {
-        existing.at = Date.now();
-        return { key, d: prev.d, exp: 0, at: existing.at, bytes: existing.bytes, immutable: true };
+        existing.at = clock();
+        return { key, d: prev.d, exp: 0, at: existing.at, ts: existing.ts, bytes: existing.bytes, immutable: true };
       }
     }
-    const rec = { key, d, exp: ttl === Infinity ? 0 : Date.now() + ttl, at: Date.now() };
+    const t = clock();
+    const rec = { key, d, exp: ttl === Infinity ? 0 : t + ttl, at: t, ts: t };
     const body = JSON.stringify(rec);
     rec.bytes = Buffer.byteLength(body);
     await evict(rec.bytes, key);
@@ -170,7 +176,7 @@ function createStore(dataDir, opts = {}) {
       await writeAtomic(fileOf(key), body);
     }
     if (existing) bytes -= existing.bytes || 0;
-    index.set(key, { key, exp: rec.exp, at: rec.at, bytes: rec.bytes });
+    index.set(key, { key, exp: rec.exp, at: rec.at, ts: rec.ts, bytes: rec.bytes });
     bytes += rec.bytes;
     return rec;
   }
@@ -180,6 +186,13 @@ function createStore(dataDir, opts = {}) {
     const meta = index.get(key);
     return isFresh(meta);
   }
+
+  /* has: a record exists, however old (what the refresh gate serves). info: its index entry { exp, ts, ... } or null. */
+  async function has(key) {
+    await readyP();
+    return index.has(key);
+  }
+  function info(key) { return index.get(key) || null; }
 
   function stats() {
     return { bytes, count: index.size, cap, dir: dataDir };
@@ -196,7 +209,10 @@ function createStore(dataDir, opts = {}) {
     put,
     remove,
     hasFresh,
+    has,
+    info,
     isFresh,
+    now: clock,
     stats,
     clear,
     evict,

@@ -81,7 +81,7 @@ function createRatings({ store, limiter, dataDir, workers = 4, saveEvery = 20, m
   async function listPlayerIds(tid) {
     const get = async (page) => {
       const key = 'p:' + tid + ':' + page;
-      if (await store.hasFresh(key)) { const rec = await store.get(key, { peek: true }); if (rec && rec.d) return rec.d; }
+      if (await store.has(key)) { const rec = await store.get(key, { peek: true }); if (rec && rec.d) return rec.d; } // any age: the player list is refreshed by the tournament's daily cycle
       const d = await limiter.fetchPath('tournaments/' + tid + '/players?page_size=100&page=' + page, { priority: 1 });
       await store.put(key, d);
       return d;

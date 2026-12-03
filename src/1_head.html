@@ -65,6 +65,8 @@ a:hover { text-decoration: underline; }
   .spinner, .progress.indet > div { animation: none; }
   .progress.indet > div { width: 50%; }
 }
+#refreshNote { margin: -6px 0 18px; }
+#refreshNote .rf-btn { margin-left: 10px; padding: 3px 10px; font-size: 0.85rem; }
 #cacheLine { color: var(--muted); font-size: 0.9rem; margin: -6px 0 18px; }
 #cacheLine .cache-bar { height: 6px; background: var(--card); border-radius: 3px; overflow: hidden; border: 1px solid var(--border); margin-top: 6px; }
 #cacheLine .cache-bar > div { height: 100%; background: var(--success); width: 0; transition: width .3s; }
@@ -221,6 +223,7 @@ img.flag { width: 20px; height: 15px; object-fit: cover; border-radius: 2px; ver
   </div>
   <div id="statusLine">Ready.</div>
   <div id="cacheLine" class="hidden" aria-live="polite"></div>
+  <div id="refreshNote" class="note small hidden" aria-live="polite"></div>
 
   <div id="app" class="hidden">
     <div class="nav">

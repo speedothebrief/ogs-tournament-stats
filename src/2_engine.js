@@ -136,14 +136,15 @@ const OGS = (function () {
   }
   /* Same-origin cache already rate-limits itself against OGS. Do not also drip-feed
      those local requests at 1.6/s — that made a cached visit take as long as a cold one. */
-  async function fetchFromCache(url, { timeout = 20000, isCancelled = () => false } = {}) {
+  async function fetchFromCache(url, { timeout = 20000, isCancelled = () => false, tid = null } = {}) {
     let lastErr = null;
     for (let tries = 0; tries < 3; tries++) {
       if (isCancelled()) throw new Cancelled();
       const ctl = new AbortController();
       const timer = setTimeout(() => ctl.abort(), timeout);
       try {
-        const res = await fetch(url, { signal: ctl.signal });
+        // X-OGS-Tournament: which tournament page this is for, so the cache server applies that tournament's once-a-day refresh rule to game / player requests too
+        const res = await fetch(url, tid ? { signal: ctl.signal, headers: { 'X-OGS-Tournament': String(tid) } } : { signal: ctl.signal });
         if (isCancelled()) throw new Cancelled();
         const body = res.ok ? await res.json() : null;
         if (res.status === 429) {
@@ -170,8 +171,8 @@ const OGS = (function () {
     L.failed++; notify();
     throw lastErr || new Error((lastErr && lastErr.name === 'AbortError' ? 'Timed out' : 'Network error') + ' loading ' + url);
   }
-  function enqueue(url, { priority = 5, timeout = 20000, isCancelled = () => false } = {}) {
-    if (!isOgsUrl(url)) return fetchFromCache(url, { timeout, isCancelled });
+  function enqueue(url, { priority = 5, timeout = 20000, isCancelled = () => false, tid = null } = {}) {
+    if (!isOgsUrl(url)) return fetchFromCache(url, { timeout, isCancelled, tid });
     return new Promise((resolve, reject) => {
       L.queue.push({ url, priority, timeout, isCancelled, resolve, reject, tries: 0, seq: ++L.seq });
       notify(); pump();
@@ -188,7 +189,14 @@ const OGS = (function () {
      otherwise directly to the public OGS API. A future shared cache can plug in here, plus
      optional CFG.statusEndpoint / CFG.eventsEndpoint for progress of a server-side crawl.
      Until that backend exists, everything is stored in this browser (IndexedDB, 10 GB cap). */
+  /* clock of the cache and the refresh rule; configure({ now }) replaces it (tests) */
+  const clk = () => (CFG.now ? CFG.now() : Date.now());
   const CFG = {
+    now: null,
+    /* Open games and tournament status are refreshed at most once per refreshMs per tournament (the shared server applies the same rule on its side;
+       its REFRESH_HOURS wins when there is one). A manual refresh needs minForceMs since the last one. */
+    refreshMs: 24 * 3600e3,
+    minForceMs: 3600e3,
     apiBase: API,
     cacheEndpoint: null,
     statusEndpoint: null,
@@ -211,6 +219,9 @@ const OGS = (function () {
     if ('statusEndpoint' in opts) CFG.statusEndpoint = opts.statusEndpoint;
     if ('eventsEndpoint' in opts) CFG.eventsEndpoint = opts.eventsEndpoint;
     if (opts.cacheCap != null) CFG.cacheCap = opts.cacheCap;
+    if ('now' in opts) CFG.now = typeof opts.now === 'function' ? opts.now : null;
+    if (opts.refreshMs != null) CFG.refreshMs = opts.refreshMs;
+    if (opts.minForceMs != null) CFG.minForceMs = opts.minForceMs;
     return { ...CFG };
   }
   function configureFromPage() {
@@ -271,11 +282,12 @@ const OGS = (function () {
     if (!st) return null;
     const base = st.endsWith('/') ? st : st + '/';
     const evBase = ev.endsWith('/') ? ev : ev + '/';
-    return { status: base + tid + '/status', events: evBase + tid + '/events', games: base + tid + '/games' };
+    return { status: base + tid + '/status', events: evBase + tid + '/events', games: base + tid + '/games', refresh: base + tid + '/refresh' };
   }
 
   const mem = new Map(), inflight = new Map();
   const PREFIX = 'ogsts1:';
+  const CACHE_GRACE = 2 * 24 * 3600e3; // expired records are kept two more days (the once-a-day refresh rule serves them past their TTL)
   let persistKind = 'memory'; // 'idb' | 'session' | 'memory'
   let idb = null, idbOpen = null, persistBytes = 0;
 
@@ -283,14 +295,15 @@ const OGS = (function () {
     try { return new TextEncoder().encode(typeof v === 'string' ? v : JSON.stringify(v)).length; } catch (e) { return 0; }
   }
   function recBytes(rec) { return rec.bytes || byteSize({ d: rec.d, exp: rec.exp }); }
-  function pickEvictions(entries, totalBytes, cap, incomingBytes, keepKey) {
-    const now = Date.now();
+  /* graceMs: entries that expired less than this long ago are kept, so the once-a-day refresh rule can show them (see CACHE_GRACE) */
+  function pickEvictions(entries, totalBytes, cap, incomingBytes, keepKey, graceMs = 0) {
+    const now = clk();
     let bytes = totalBytes;
     const del = [];
     const gone = new Set();
     for (const e of entries) {
       if (e.key === keepKey) continue;
-      if (e.exp && e.exp < now) { del.push(e.key); gone.add(e.key); bytes -= e.bytes || 0; }
+      if (e.exp && e.exp + graceMs < now) { del.push(e.key); gone.add(e.key); bytes -= e.bytes || 0; }
     }
     if (bytes + incomingBytes <= cap) return del;
     const rest = entries.filter(e => e.key !== keepKey && !gone.has(e.key)).sort((a, b) => (a.at || 0) - (b.at || 0));
@@ -330,14 +343,14 @@ const OGS = (function () {
     } catch (e) {}
     return { entries, total };
   }
-  function sessionGet(key) {
+  function sessionGet(key, stale) {
     if (!sessionStore) return undefined;
     try {
       const raw = sessionStore.getItem(PREFIX + key);
       if (!raw) return undefined;
       const o = JSON.parse(raw);
-      if (o.exp && o.exp < Date.now()) { sessionStore.removeItem(PREFIX + key); return undefined; }
-      o.at = Date.now();
+      if (!stale && o.exp && o.exp < clk()) { sessionStore.removeItem(PREFIX + key); return undefined; }
+      o.at = clk();
       try { sessionStore.setItem(PREFIX + key, JSON.stringify(o)); } catch (e) {}
       return o;
     } catch (e) { return undefined; }
@@ -347,7 +360,7 @@ const OGS = (function () {
     const body = JSON.stringify(rec);
     rec.bytes = body.length;
     const { entries, total } = sessionMeta();
-    const evict = pickEvictions(entries, total, CFG.cacheCap, rec.bytes, rec.key);
+    const evict = pickEvictions(entries, total, CFG.cacheCap, rec.bytes, rec.key, CACHE_GRACE);
     evict.forEach(k => { try { sessionStore.removeItem(PREFIX + k); } catch (e) {} mem.delete(k); });
     try { sessionStore.setItem(PREFIX + rec.key, body); return true; }
     catch (e) { return false; }
@@ -376,7 +389,7 @@ const OGS = (function () {
   }
   function touchMeta(key) {
     const m = metaIdx.get(key); if (!m) return;
-    m.at = Date.now(); metaDirty.add(key);
+    m.at = clk(); metaDirty.add(key);
     if (!metaTimer) metaTimer = setTimeout(flushMeta, 3000);
   }
   function cacheReady() {
@@ -426,29 +439,29 @@ const OGS = (function () {
   function idbDrop(keys) { // in-memory bookkeeping for keys that were deleted from the stores
     for (const k of keys) { const m = metaIdx.get(k); if (m) { persistBytes = Math.max(0, persistBytes - (m.bytes || 0)); metaIdx.delete(k); } metaDirty.delete(k); mem.delete(k); }
   }
-  async function persistGet(key) {
+  async function persistGet(key, stale) {
     await cacheReady();
     if (idb) {
       const meta = metaIdx.get(key);
       if (!meta) return undefined; // known miss, no database read
       try {
-        if (meta.exp && meta.exp < Date.now()) { await persistDelete([key]); return undefined; }
+        if (!stale && meta.exp && meta.exp < clk()) { await persistDelete([key]); return undefined; }
         const rec = await idbReq(idb.transaction('kv', 'readonly').objectStore('kv').get(key));
         if (!rec) { idbDrop([key]); return undefined; }
-        touchMeta(key); rec.at = Date.now();
+        touchMeta(key); rec.at = clk();
         return rec;
       } catch (e) { return undefined; }
     }
-    return sessionGet(key);
+    return sessionGet(key, stale);
   }
-  async function persistGetMany(keys) {
+  async function persistGetMany(keys, stale) {
     await cacheReady();
     const out = new Map();
     if (!keys.length) return out;
     if (idb) {
       try {
-        const now = Date.now();
-        const want = keys.filter(k => { const m = metaIdx.get(k); return m && !(m.exp && m.exp < now); });
+        const now = clk();
+        const want = keys.filter(k => { const m = metaIdx.get(k); return m && (stale || !(m.exp && m.exp < now)); });
         const store = idb.transaction('kv', 'readonly').objectStore('kv');
         await Promise.all(want.map(async k => {
           try { const rec = await idbReq(store.get(k)); if (rec) { out.set(k, rec); touchMeta(k); } } catch (e) {}
@@ -456,7 +469,7 @@ const OGS = (function () {
       } catch (e) {}
       return out;
     }
-    if (sessionStore) keys.forEach(k => { const rec = sessionGet(k); if (rec) out.set(k, rec); });
+    if (sessionStore) keys.forEach(k => { const rec = sessionGet(k, stale); if (rec) out.set(k, rec); });
     return out;
   }
   async function persistDelete(keys) {
@@ -476,7 +489,7 @@ const OGS = (function () {
   }
   async function persistPut(rec) {
     await cacheReady();
-    rec.at = rec.at || Date.now();
+    rec.at = rec.at || clk();
     rec.bytes = recBytes(rec);
     if (idb) {
       const write = async () => {
@@ -494,7 +507,7 @@ const OGS = (function () {
         const projected = persistBytes - (old ? old.bytes || 0 : 0) + rec.bytes;
         if (projected > CFG.cacheCap || ++putsSinceSweep >= 500) {
           putsSinceSweep = 0;
-          const evict = pickEvictions([...metaIdx.values()], persistBytes, CFG.cacheCap, rec.bytes, rec.key);
+          const evict = pickEvictions([...metaIdx.values()], persistBytes, CFG.cacheCap, rec.bytes, rec.key, CACHE_GRACE);
           if (evict.length) await persistDelete(evict);
         }
         await write();
@@ -512,24 +525,25 @@ const OGS = (function () {
     }
     return sessionPut(rec);
   }
-  async function cacheGet(key) {
+  /* stale = true: a record past its TTL is still returned (the refresh rule says this tournament's open data is not due yet) */
+  async function cacheGet(key, stale) {
     const m = mem.get(key);
-    if (m && (m.exp === 0 || m.exp > Date.now())) { m.at = Date.now(); return m.d; }
-    const rec = await persistGet(key);
+    if (m && (stale || m.exp === 0 || m.exp > clk())) { m.at = clk(); return m.d; }
+    const rec = await persistGet(key, stale);
     if (!rec) return undefined;
     mem.set(key, rec);
     return rec.d;
   }
-  async function cacheGetMany(keys) {
+  async function cacheGetMany(keys, stale) {
     const out = [];
     const missing = [];
     for (const key of keys) {
       const m = mem.get(key);
-      if (m && (m.exp === 0 || m.exp > Date.now())) out.push(m.d);
+      if (m && (stale || m.exp === 0 || m.exp > clk())) out.push(m.d);
       else missing.push(key);
     }
     if (missing.length) {
-      const got = await persistGetMany(missing);
+      const got = await persistGetMany(missing, stale);
       for (const key of missing) {
         const rec = got.get(key);
         if (rec) { mem.set(key, rec); out.push(rec.d); }
@@ -538,7 +552,7 @@ const OGS = (function () {
     return out;
   }
   function cacheSet(key, d, ttl) {
-    const rec = { key, d, exp: ttl === Infinity ? 0 : Date.now() + ttl, at: Date.now() };
+    const rec = { key, d, exp: ttl === Infinity ? 0 : clk() + ttl, at: clk() };
     rec.bytes = recBytes(rec);
     mem.set(key, rec);
     return persistPut(rec);
@@ -569,12 +583,12 @@ const OGS = (function () {
       entries.forEach(e => { try { sessionStore.removeItem(PREFIX + e.key); } catch (err) {} });
     }
   }
-  function api(path, { key = path, priority = 5, ttl = 5 * 60e3, ttlFn = null, slim = x => x, timeout = 20000, isCancelled } = {}) {
+  function api(path, { key = path, priority = 5, ttl = 5 * 60e3, ttlFn = null, slim = x => x, timeout = 20000, isCancelled, tid = null, stale = false } = {}) {
     if (inflight.has(key)) return inflight.get(key);
     const p = (async () => {
-      const c = await cacheGet(key);
+      const c = await cacheGet(key, stale);
       if (c !== undefined) return c;
-      const raw = await enqueue(resourceUrl(path), { priority, timeout, isCancelled });
+      const raw = await enqueue(resourceUrl(path), { priority, timeout, isCancelled, tid });
       const d = slim(raw);
       cacheSet(key, d, ttlFn ? ttlFn(d) : ttl);
       return d;
@@ -643,11 +657,11 @@ const OGS = (function () {
   }
 
   /* ---------- API wrappers ---------- */
-  const getTournament = (id, o) => api(`tournaments/${id}`, { ...o, key: 't:' + id, slim: slimTournament, ttl: 5 * 60e3 });
-  const getRounds = (id, o) => api(`tournaments/${id}/rounds`, { ...o, key: 'r:' + id, slim: slimRounds, ttl: 5 * 60e3, timeout: 45000 });
-  const getPlayersPage = (id, page, o) => api(`tournaments/${id}/players?page_size=100&page=${page}`, { ...o, key: `p:${id}:${page}`, slim: slimPlayersPage, ttl: 10 * 60e3 });
+  const getTournament = (id, o) => api(`tournaments/${id}`, { tid: id, ...o, key: 't:' + id, slim: slimTournament, ttl: 5 * 60e3 });
+  const getRounds = (id, o) => api(`tournaments/${id}/rounds`, { tid: id, ...o, key: 'r:' + id, slim: slimRounds, ttl: 5 * 60e3, timeout: 45000 });
+  const getPlayersPage = (id, page, o) => api(`tournaments/${id}/players?page_size=100&page=${page}`, { tid: id, ...o, key: `p:${id}:${page}`, slim: slimPlayersPage, ttl: 10 * 60e3 });
   const getGame = (gid, o) => api(`games/${gid}`, { ...o, key: 'g:' + gid, slim: slimGame, ttlFn: d => (d.ended ? Infinity : 10 * 60e3) });
-  const getFull = (pid, tid, o) => api(`players/${pid}/full`, { ...o, key: `f:${pid}:${tid}`, slim: f => slimFull(f, tid), ttl: 10 * 60e3 });
+  const getFull = (pid, tid, o) => api(`players/${pid}/full`, { tid, ...o, key: `f:${pid}:${tid}`, slim: f => slimFull(f, tid), ttl: 10 * 60e3 });
 
   /* ---------- clock + vacation helpers ---------- */
   function isWeekendUTC(ms) { const d = new Date(ms).getUTCDay(); return d === 6 || d === 0; }
@@ -1217,14 +1231,14 @@ const OGS = (function () {
     });
     let inv = gameInventory(M);
     onFill({ have: inv.have, total: inv.total, added: 0, done: !missing.length });
-    if (!missing.length || isCancelled()) return { ...inv, added: 0, done: true };
+    if (!missing.length || isCancelled()) { if (!missing.length && !isCancelled()) markRefreshed(M); return { ...inv, added: 0, done: true }; }
     const BATCH = 20;
     let added = 0;
     const gate = predictionGate(M, now, opt.onPrediction);
     for (let i = 0; i < missing.length; i += BATCH) {
       if (isCancelled()) break;
       const slice = missing.slice(i, i + BATCH);
-      const games = await Promise.all(slice.map(gid => getGame(gid, { priority: 6, isCancelled }).catch(e => {
+      const games = await Promise.all(slice.map(gid => getGame(gid, { priority: 6, isCancelled, tid: M.tid, stale: !!(M.refresh && M.refresh.mode === 'cache') }).catch(e => {
         if (e && e.cancelled) throw e;
         if (M.errors) M.errors.push('Game ' + gid + ': ' + (e && e.message ? e.message : e));
         return null;
@@ -1242,21 +1256,96 @@ const OGS = (function () {
     inv = gameInventory(M);
     const done = inv.have >= inv.total || isCancelled();
     onFill({ have: inv.have, total: inv.total, added, done: !isCancelled() && inv.have >= inv.total });
+    if (!isCancelled()) markRefreshed(M); // the whole pass ran: open games, status, rounds and players are as fresh as this visit (an open game never counts as `have`, so have < total is normal)
     return { ...inv, added, done: !isCancelled() && inv.have >= inv.total };
+  }
+
+  /* ---------- once-a-day refresh state (what the page shows, and the browser-only rule) ---------- */
+  const refreshKey = tid => 'x:' + tid;
+  function browserRefreshState(M, refreshedAt, mode, now) {
+    return { source: 'browser', tid: M.tid, mode, refreshedAt, nextAt: refreshedAt == null ? null : refreshedAt + CFG.refreshMs,
+      forceAt: refreshedAt == null ? null : refreshedAt + CFG.minForceMs, windowMs: CFG.refreshMs, minForceMs: CFG.minForceMs, serverNow: now, localAt: Date.now() };
+  }
+  /* Browser-only mode: the open data of this tournament is complete as of now (called when the games have been filled). Starts the daily window. */
+  function markRefreshed(M) {
+    if (!M || CFG.statusEndpoint || !M.refresh || M.refresh.source !== 'browser' || M.refresh.mode !== 'refreshing') return null;
+    const t = clk();
+    cacheSet(refreshKey(M.tid), { refreshedAt: t }, Infinity);
+    M.refresh = browserRefreshState(M, t, 'refreshing-done', t);
+    M.refresh.mode = 'cache';
+    M.refresh.justRefreshed = true;
+    return M.refresh;
+  }
+  /* The tournament's refresh state: { source, mode: 'cache' | 'refreshing', refreshedAt, nextAt, forceAt, windowMs, minForceMs, serverNow, localAt }.
+     With the cache server it is the server's (GET status; the server starts a refresh there if one is due); otherwise this browser's. null when unknown. */
+  async function refreshState(M) {
+    if (!M || !M.tid) return null;
+    const urls = serverUrls(M.tid);
+    if (urls) {
+      try {
+        const r = await fetch(urls.status);
+        if (!r.ok) return null;
+        const j = await r.json();
+        const f = j && j.refresh;
+        if (!f) return null;
+        return { source: 'server', tid: M.tid, mode: f.mode, refreshedAt: f.refreshedAt, nextAt: f.nextAt, forceAt: f.forceAt, windowMs: f.windowMs, minForceMs: f.minForceMs, serverNow: f.now, localAt: Date.now(), crawl: j.state };
+      } catch (e) { return null; }
+    }
+    return M.refresh ? { ...M.refresh } : null;
+  }
+  /* Delete this tournament's open-game data from the browser cache (status, rounds, players, player clocks, unfinished games) so a deliberate refresh really refetches */
+  async function forgetOpenData(M) {
+    const tid = M.tid, keys = new Set();
+    const re = new RegExp('^(?:[trp]:' + tid + '(?::\\d+)?|f:\\d+:' + tid + ')$');
+    for (const k of mem.keys()) if (re.test(k)) keys.add(k);
+    for (const k of metaIdx.keys()) if (re.test(k)) keys.add(k);
+    if (sessionStore) sessionMeta().entries.forEach(e => { if (re.test(e.key)) keys.add(e.key); });
+    if (M.games) for (const [gid, g] of M.games) if (!g.ended) keys.add('g:' + gid);
+    keys.forEach(k => mem.delete(k));
+    await persistDelete([...keys]);
+    return keys.size;
+  }
+  /* "Refresh now": asks the server (or, in browser-only mode, forgets the daily-window mark) and clears the browser's copy of the open data.
+     Refused with err.status 429 and err.retryAfterMs when the last refresh is less than minForceMs old. The caller reloads afterwards. */
+  async function refreshNow(M) {
+    const urls = serverUrls(M.tid);
+    if (urls) {
+      const r = await fetch(urls.refresh, { method: 'POST', headers: { 'X-OGS-Refresh': '1' } });
+      let j = null; try { j = await r.json(); } catch (e) {}
+      if (!r.ok) { const e = new Error((j && j.error) || ('HTTP ' + r.status)); e.status = r.status; e.retryAfterMs = (Number(r.headers.get('Retry-After')) || 0) * 1000; throw e; }
+    } else {
+      const x = await cacheGet(refreshKey(M.tid), true);
+      const t = clk();
+      if (x && x.refreshedAt != null && t - x.refreshedAt < CFG.minForceMs) {
+        const e = new Error('Refreshed recently. Refresh now is available again in ' + Math.ceil((x.refreshedAt + CFG.minForceMs - t) / 60000) + ' min.');
+        e.status = 429; e.retryAfterMs = x.refreshedAt + CFG.minForceMs - t; throw e;
+      }
+      mem.delete(refreshKey(M.tid)); await persistDelete([refreshKey(M.tid)]);
+    }
+    await forgetOpenData(M);
+    return true;
   }
 
   async function analyze(tid, opt = {}) {
     const isCancelled = opt.isCancelled || (() => false);
     const progress = opt.onProgress || (() => {});
     const emit = opt.onUpdate || (() => {});
-    const now = opt.now || Date.now();
+    const now = opt.now || clk();
     const sampleSize = opt.sampleSize || 80;
-    const C = { isCancelled };
+    const C = { isCancelled, tid, stale: false };
     const M = { tid, now, t: null, rounds: null, players: null, playersById: new Map(), games: new Map(), fulls: new Map(), roundInfo: [],
-      currentRound: null, holdouts: [], staleResults: [], prediction: null, tournamentEnd: null, errors: [], pool: null, notes: [] };
+      currentRound: null, holdouts: [], staleResults: [], prediction: null, tournamentEnd: null, errors: [], pool: null, notes: [], refresh: null };
     const check = () => { if (isCancelled()) throw new Cancelled(); };
     const addGame = g => attachGame(M, g);
     await cacheReady();
+    /* Once-a-day rule, browser-only mode: when this tournament's open data was refreshed less than refreshMs ago, everything is read from the
+       browser cache (records past their TTL included) and nothing is fetched for it. With the cache server the server applies the rule
+       (OGS.refreshState reads its answer). */
+    if (!CFG.statusEndpoint) {
+      const x = await cacheGet(refreshKey(tid), true);
+      if (x && x.refreshedAt != null && Math.max(0, now - x.refreshedAt) < CFG.refreshMs) { C.stale = true; M.refresh = browserRefreshState(M, x.refreshedAt, 'cache', now); }
+      else M.refresh = browserRefreshState(M, x && x.refreshedAt != null ? x.refreshedAt : null, 'refreshing', now);
+    }
 
     const phase = { step: 1, steps: 6, msg: '', phaseDone: 0, phaseTotal: 0, frac: 0, indeterminate: true, workDone: 0, workTotal: 2 };
     let peakFrac = 0, planReady = false;
@@ -1294,7 +1383,7 @@ const OGS = (function () {
     M.rounds.forEach(r => r.m.forEach(m => allGids.push(m[3])));
     if (allGids.length) {
       report(2, 'loading games already cached in this browser', 0, 1);
-      const cached = await cacheGetMany(allGids.map(id => 'g:' + id));
+      const cached = await cacheGetMany(allGids.map(id => 'g:' + id), C.stale);
       cached.forEach(addGame);
       const inv0 = gameInventory(M);
       if (inv0.have) report(2, `${inv0.have} of ${inv0.total} games already cached`, 1, 1);
@@ -1740,6 +1829,7 @@ const OGS = (function () {
 
   return { esc, num, intId, rankLabel, ratingToRank, rankToRating, rankTenths, boundedRank, rankFromRatings, fmtDur, fmtDate, fmtInt, quantile, median, parseResult, analyze, getGame, getFull,
     stats, listeners, dropQueued, gameWinner, boardPosition, activeBetween, wallForActive, gameClockState, roundDashboard, playersGoneDashboard, packHistory, histIdxAt, rankDistribution, rankColumns, rankSummary, rankGames, rankTable, RK_DEFAULTS, ratingUrls, ratingStatus, pullRatings, predict, predictAnalog, buildPool, vacPolicy, ASSUME, BACKTEST, DAY, YEAR, HOUR, Cancelled,
+    refreshState, refreshNow, markRefreshed, forgetOpenData,
     configure, configureFromPage, detectServer, pageDirUrl, resourceUrl, cacheReady, cacheGet, cacheSet, cacheGetMany, cacheStats, cacheClear, pickEvictions,
     startFill, startServerSync, refreshPrediction, refreshPredictionAsync, predictionGate, predWorkerSource, predItem, predWorkerStats: () => ({ ...PRED.stats, lastCost: PRED.lastCost, worker: PRED.stats.worker, failed: PRED.failed }), attachGame, gameInventory, slimGame, localParts };
 })();

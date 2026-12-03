@@ -6,7 +6,7 @@ const zlib = require('zlib');
 const fsp = require('fs/promises');
 const path = require('path');
 const { createStore } = require('./store');
-const { normalizeApiPath, cacheKey, createLimiter } = require('./ogs');
+const { normalizeApiPath, createLimiter } = require('./ogs');
 const { createCrawler } = require('./crawl');
 const { createRatings } = require('./ratings');
 
@@ -14,6 +14,13 @@ const PORT = Number(process.env.PORT) > 0 ? Number(process.env.PORT) : 8787;
 const DATA_DIR = process.env.DATA_DIR || '/data';
 const STATIC_DIR = process.env.STATIC_DIR || guessStaticDir();
 const CACHE_CAP = parseCap();
+
+/* Refresh policy (1.4.0): open games / tournament status are re-fetched from OGS at most once per REFRESH_HOURS per tournament
+   (default 24); inside that window everything is served from the cache. A manual "Refresh now" needs REFRESH_MIN_MINUTES (default 60)
+   since the last refresh. See server/crawl.js. */
+function positiveNumber(v, dflt) { const n = Number(v); return v != null && v !== '' && Number.isFinite(n) && n > 0 ? n : dflt; }
+const REFRESH_MS = positiveNumber(process.env.REFRESH_HOURS, 24) * 3600e3;
+const REFRESH_MIN_MS = positiveNumber(process.env.REFRESH_MIN_MINUTES, 60) * 60e3;
 
 function parseCap() {
   if (process.env.CACHE_CAP_BYTES && Number(process.env.CACHE_CAP_BYTES) > 0)
@@ -78,9 +85,10 @@ function routePath(pathname, req) {
 
 function log(...a) { console.log(new Date().toISOString(), ...a); }
 
-const store = createStore(DATA_DIR, { cap: CACHE_CAP });
+// Records are kept for a day past their TTL so the refresh gate can serve them for the whole window (see store.pickEvictions)
+const store = createStore(DATA_DIR, { cap: CACHE_CAP, staleGraceMs: REFRESH_MS + 24 * 3600e3 });
 const limiter = createLimiter();
-const crawler = createCrawler({ store, limiter, dataDir: DATA_DIR });
+const crawler = createCrawler({ store, limiter, dataDir: DATA_DIR, refreshMs: REFRESH_MS, minForceMs: REFRESH_MIN_MS });
 const ratings = createRatings({ store, limiter, dataDir: DATA_DIR, log });
 
 function send(res, status, body, headers) {
@@ -154,29 +162,16 @@ async function handleApiV1(req, res, url) {
     send(res, 403, { error: 'This path is not allowed.' });
     return;
   }
-  const key = cacheKey(norm);
-  crawler.maybeStartFromPath(norm);
+  // The page says which tournament it is working on (X-OGS-Tournament) so game / player requests, which carry no tournament id, obey its refresh gate too
+  const hdr = req.headers['x-ogs-tournament'];
   try {
-    if (key && await store.hasFresh(key)) {
-      const rec = await store.get(key, { peek: true });
-      if (rec) {
-        if (req.method === 'HEAD') {
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'X-OGS-Cache': 'HIT' });
-          res.end();
-          return;
-        }
-        send(res, 200, rec.d, { 'X-OGS-Cache': 'HIT' });
-        return;
-      }
-    }
-    const data = await limiter.fetchPath(norm, { priority: 2 });
-    if (key) await store.put(key, data);
+    const { data, cache } = await crawler.serve(norm, { tid: hdr && /^\d{1,10}$/.test(String(hdr)) ? Number(hdr) : null, priority: 2 });
     if (req.method === 'HEAD') {
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'X-OGS-Cache': 'MISS' });
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'X-OGS-Cache': cache });
       res.end();
       return;
     }
-    send(res, 200, data, { 'X-OGS-Cache': 'MISS' });
+    send(res, 200, data, { 'X-OGS-Cache': cache });
   } catch (e) {
     const status = e && e.status ? e.status : 502;
     send(res, status, { error: e && e.message ? e.message : 'Upstream error' });
@@ -218,6 +213,19 @@ async function handleRatings(req, res, tid, what, url) {
   }
 }
 
+/* POST /api/tournaments/:id/refresh — "Refresh now". Needs the custom header (a cross-site form cannot send it) and respects the minimum interval. */
+async function handleRefresh(req, res, tid) {
+  if (req.method !== 'POST') return send(res, 405, { error: 'Use POST to refresh now' });
+  if (req.headers['x-ogs-refresh'] !== '1') return send(res, 400, { error: 'Missing X-OGS-Refresh header' });
+  try {
+    const r = await crawler.forceRefresh(tid);
+    send(res, r.started ? 202 : 200, Object.assign({ started: r.started, reason: r.reason || null }, r.status));
+  } catch (e) {
+    const headers = e.retryAfterMs ? { 'Retry-After': String(Math.ceil(e.retryAfterMs / 1000)) } : undefined;
+    send(res, e.status || 500, { error: e.message || 'refresh error', refresh: e.refresh || null }, headers);
+  }
+}
+
 function handleEvents(req, res, tid) {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
@@ -248,6 +256,8 @@ function handleHealth(res) {
     cacheBytes: st.bytes,
     cacheCount: st.count,
     limiter: lim,
+    refreshHours: REFRESH_MS / 3600e3,
+    refreshMinMinutes: REFRESH_MIN_MS / 60e3,
     version: BUILD.version,
     commit: BUILD.commit,
     built: BUILD.built
@@ -271,6 +281,8 @@ const server = http.createServer(async (req, res) => {
       if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { error: 'Only GET is allowed' });
       return handleStatus(req, res, mStatus[1]);
     }
+    const mRefresh = p.match(/^\/api\/tournaments\/(\d+)\/refresh$/);
+    if (mRefresh) return handleRefresh(req, res, mRefresh[1]);
     const mEvents = p.match(/^\/api\/tournaments\/(\d+)\/events$/);
     if (mEvents) {
       if (req.method !== 'GET') return send(res, 405, { error: 'Only GET is allowed' });
@@ -329,4 +341,4 @@ if (require.main === module) {
   main().catch(e => { console.error(e); process.exit(1); });
 }
 
-module.exports = { server, store, limiter, crawler, ratings, main, PORT, DATA_DIR, CACHE_CAP, BASE_PATH, normalizePrefix, routePath, prefixesFor };
+module.exports = { server, store, limiter, crawler, ratings, main, PORT, DATA_DIR, CACHE_CAP, REFRESH_MS, REFRESH_MIN_MS, BASE_PATH, normalizePrefix, routePath, prefixesFor };

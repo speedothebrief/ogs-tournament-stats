@@ -96,6 +96,18 @@ Push to `main`. GitHub Actions builds a new `:latest` image. If you left the opt
 
 The `data` volume is left alone, so the cache is kept.
 
+## Refresh policy: open games once a day (v1.4.0)
+
+Per tournament, open games, the tournament status, the round tables and the player list are fetched from OGS **at most once per 24 hours**. A visit (or reload) inside that window is answered entirely from the cache, however old the records are, and sends no request to OGS for open games; the page says so ("Cached data, last refreshed 3h 14m ago. Next refresh available in 20h 45m"). The first visit after 24 hours refreshes the open games, status, rounds and players once; finished games are immutable and are never fetched again. A tournament nobody has seen before still loads completely, and a crawl that was interrupted (restart, error) resumes: an open refresh is finished without repeating what it already fetched, and a game record missing altogether is fetched even inside the window.
+
+- *Where it is kept.* `refreshedAt` (when the last refresh completed) and `cycleStartedAt` (set while one is under way) in the crawl state file `data/crawls/<id>.json`, so it survives restarts. Files from older versions keep working: a finished crawl counts as refreshed when it finished.
+- *Settings.* `REFRESH_HOURS` (default 24) is the window; `REFRESH_MIN_MINUTES` (default 60) is the shortest time between a refresh and a manual one. Invalid or non-positive values fall back to the defaults. `GET /api/health` shows both.
+- *Refresh now.* A button in the note, shown only when the last refresh is at least `REFRESH_MIN_MINUTES` old (otherwise it says when it becomes available). It is `POST /api/tournaments/<id>/refresh` with the header `X-OGS-Refresh: 1` (429 + `Retry-After` inside the minimum interval); it starts a refresh of the open games like the daily one and the page reloads.
+- *How requests find their tournament.* The page sends `X-OGS-Tournament: <id>` with its API requests, because game and player requests carry no tournament id; requests without it (other clients) keep the old short TTLs (5 min status/rounds, 10 min players/open games). The rating-history crawl has its own 7-day TTL, and the player list it reads is taken from the cache at any age.
+- *Cache sweep.* Records past their TTL are now kept for a day beyond the window instead of being swept at once, so the gate can serve them; the size cap still evicts least-recently-used first.
+- *Browser-only mode (no Node server).* The same rule runs on the browser's own cache (IndexedDB): a mark `x:<id>` is written when a full pass has loaded the open data, and within 24 hours the page reads records past their TTL instead of fetching (a missing record is still fetched). "Refresh now" needs one hour since the last refresh and clears the browser's copy of the tournament's open data before reloading. The window is `OGS.configure({ refreshMs, minForceMs })`.
+- *Tests.* `node tests/check-refresh.cjs` (mock OGS, injected clock, restart, env, HTTP endpoint) and `node tests/check-refresh-browser.cjs`.
+
 ## Changing the cache size
 
 The default ceiling is 10 GB. In `docker-compose.yml`, set `CACHE_CAP_GB` and recreate the project. `CACHE_CAP_BYTES` wins if both are set.
