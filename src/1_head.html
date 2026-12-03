@@ -105,6 +105,15 @@ button.search-clear { position: absolute; right: 7px; top: 50%; transform: trans
   cursor: pointer; display: none; }
 button.search-clear:hover { background: #3d4d63; color: var(--text); }
 .search-wrap.has-value button.search-clear { display: inline-block; }
+.dash { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 14px; }
+.dc { background: var(--card2); border: 1px solid var(--border); border-radius: 10px; padding: 12px; min-width: 0; }
+.dc h3 { margin: 0 0 6px; font-size: 0.95rem; }
+.dc-total { font-size: 0.9rem; color: var(--muted); margin-top: 2px; }
+.dc-note { margin-top: 6px; font-size: 0.78rem; }
+.dc-ranks { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+.dc-ranks th { text-align: left; color: var(--muted); font-weight: 500; font-size: 0.78rem; padding: 2px 6px; }
+.dc-ranks td { padding: 5px 6px; border-bottom: 1px solid var(--border); vertical-align: top; }
+.dc-ranks td.rk { width: 2.5em; font-weight: 600; color: var(--text); }
 .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
 @media (max-width: 820px) { .row2 { grid-template-columns: 1fr; } }
 svg text { fill: var(--muted); font-size: 11px; font-family: inherit; }
@@ -205,12 +214,13 @@ img.flag { width: 20px; height: 15px; object-fit: cover; border-radius: 2px; ver
 
   <div id="app" class="hidden">
     <div class="nav">
-      <a href="#sec-overview">Overview</a><a href="#sec-predict">Next round</a><a href="#sec-rounds">Rounds</a>
+      <a href="#sec-overview">Overview</a><a href="#sec-predict">Next round</a><a href="#sec-rounds">Rounds</a><a href="#sec-dash">Dashboard</a>
       <a href="#sec-standings">Standings</a><a href="#sec-player">Player</a><a href="#sec-visuals">Highlights</a><a href="#sec-trophies">Trophies</a><a href="#sec-method">About</a>
     </div>
     <div class="card" id="sec-overview"></div>
     <div class="card" id="sec-predict"><h2>Next round</h2><div class="muted">Loading…</div></div>
     <div class="card" id="sec-rounds"><h2>Rounds</h2><div class="muted">Loading…</div></div>
+    <div class="card hidden" id="sec-dash"></div>
     <div class="card" id="sec-standings"><h2>Standings</h2><div class="muted">Loading players…</div></div>
     <div class="card" id="sec-player"><h2>Player journey</h2><div class="muted">Pick a player in the standings (or in any table) to see their journey through this tournament.</div></div>
     <div class="card" id="sec-visuals"><h2>Highlights &amp; visuals</h2><div class="muted">Loading…</div></div>

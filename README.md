@@ -115,6 +115,8 @@ DATA_DIR=./data PORT=8787 CACHE_CAP_GB=10 node server/server.js
 
 Open `http://127.0.0.1:8787/`.
 
+**Round dashboard.** A card of panels modelled on the stats the tournament director posts on the forum (games pie and progress, players by status and players gone over time, leaderboard ranks, games performance and performance index, completed games per player and per group, daily averages), for any round. Groups come from the pairings, and the players-gone dates are approximate because OGS only reports the current flag; the card explains both. Groups panels hide on rounds that are not made of groups.
+
 **Version indicator.** The footer shows `v<VERSION> · <short commit> · <build date>`, and `/api/health` returns `version`, `commit` and `built`. `build.sh` reads `VERSION`, takes the commit from `GIT_SHA` (the Docker build-arg, which the GitHub Actions workflow sets to `github.sha`) or `git rev-parse --short HEAD`, and falls back to `dev`. Bump the number in `VERSION` when you want a new one.
 
 ### 2. Docker, no path prefix

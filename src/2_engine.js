@@ -1473,6 +1473,106 @@ const OGS = (function () {
     return 'tie';
   }
 
+  /* ---------- round dashboard numbers (the panels in the tournament director's dashboards) ----------
+     Everything here comes from the round tables (who played whom, and the result), the players list (disqualified /
+     withdrew flags) and, only for dates, the finished games loaded so far. Definitions:
+       completed game  = a match in the round table with a result (a win for either side, or a tie)
+       % completed     = completed games / games the player (or group) was assigned in that round
+       group           = a set of players linked by games in the round (connected components of the match graph; OGS does
+                         not name groups in the round table). Only used when the round really is made of small groups.
+       performance     = wins - losses over the player's completed games in that round (ties count for neither)
+       left the tournament (date) = OGS only gives a current flag, never a date, so a disqualified player is dated by the
+                         end of their earliest game lost on time, and a player who withdrew by the end of their earliest
+                         game lost by resignation, among the games loaded so far. Players without such a game are counted
+                         in the totals but not on the timeline. */
+  const DASH_BINS = 12; // 0%, (0-10], ..., (80-90], (90-100), 100%
+  function pctBin(done, total) { if (!total) return -1; if (!done) return 0; return done >= total ? DASH_BINS - 1 : 1 + Math.min(9, Math.floor(done / total * 10)); }
+  function trailingAvg(a, win) {
+    const out = new Float32Array(a.length); let sum = 0;
+    for (let i = 0; i < a.length; i++) { sum += a[i]; if (i >= win) sum -= a[i - win]; out[i] = sum / Math.min(win, i + 1); }
+    return out;
+  }
+  function dayBuckets(t0, now) { return Math.min(4000, Math.max(1, Math.floor((now - t0) / DAY) + 1)); }
+  function roundDashboard(M, n, now) {
+    const r = M && M.rounds && M.rounds.find(x => x.n === n);
+    if (!r || !r.m.length) return null;
+    now = now || M.now || Date.now();
+    const ri = (M.roundInfo || []).find(x => x.n === n) || {};
+    const idx = new Map(), asg = [], dn = [], wn = [], ls = [], par = [];
+    const find = i => { while (par[i] !== i) { par[i] = par[par[i]]; i = par[i]; } return i; };
+    const at = id => { let i = idx.get(id); if (i === undefined) { i = asg.length; idx.set(id, i); asg.push(0); dn.push(0); wn.push(0); ls.push(0); par.push(i); } return i; };
+    let B = 0, W = 0, T = 0, open = 0;
+    for (const m of r.m) {
+      const p = parseResult(m[2]), ib = at(m[0]), iw = at(m[1]);
+      asg[ib]++; asg[iw]++;
+      const a = find(ib), b = find(iw); if (a !== b) par[a] = b;
+      if (p) { dn[ib]++; dn[iw]++; if (p === 'B') { B++; wn[ib]++; ls[iw]++; } else if (p === 'W') { W++; wn[iw]++; ls[ib]++; } else T++; } else open++;
+    }
+    const P = asg.length;
+    let maxAsg = 0; for (let i = 0; i < P; i++) if (asg[i] > maxAsg) maxAsg = asg[i];
+    const perf = new Map(), diff = new Map(), playerBins = new Int32Array(DASH_BINS);
+    let maxPerf = 0;
+    for (let i = 0; i < P; i++) {
+      const k = dn[i] * 1000 + wn[i]; const c = (perf.get(k) || 0) + 1; perf.set(k, c); if (c > maxPerf) maxPerf = c;
+      if (dn[i] > 0) { const d = wn[i] - ls[i]; diff.set(d, (diff.get(d) || 0) + 1); }
+      playerBins[pctBin(dn[i], asg[i])]++;
+    }
+    // groups
+    const gAsg = new Map(), gDone = new Map(), gSize = new Map();
+    for (let i = 0; i < P; i++) { const g = find(i); gSize.set(g, (gSize.get(g) || 0) + 1); gAsg.set(g, (gAsg.get(g) || 0) + asg[i]); gDone.set(g, (gDone.get(g) || 0) + dn[i]); }
+    const sizes = [...gSize.values()].sort((x, y) => x - y);
+    let groups = null;
+    if (sizes.length >= 2 && sizes[sizes.length >> 1] >= 3 && maxAsg >= 2) {
+      const bins = new Int32Array(DASH_BINS); let allDone = 0, none = 0;
+      for (const g of gSize.keys()) { const t = gAsg.get(g) / 2, d = gDone.get(g) / 2; bins[pctBin(d, t)]++; if (d >= t) allDone++; if (!d) none++; }
+      groups = { count: gSize.size, bins, allDone, none, maxSize: sizes[sizes.length - 1], minSize: sizes[0] };
+    }
+    // timeline (dates need the finished games to be loaded)
+    let series = null;
+    const t0 = ri.start || null;
+    if (t0 && t0 < now) {
+      const nb = dayBuckets(t0, now);
+      const bw = new Int32Array(nb), ww = new Int32Array(nb), tw = new Int32Array(nb);
+      let dated = 0;
+      for (const m of r.m) {
+        const p = parseResult(m[2]); if (!p) continue;
+        const g = M.games.get(m[3]); if (!g || !g.ended) continue;
+        let d = Math.floor((g.ended - t0) / DAY); d = d < 0 ? 0 : d >= nb ? nb - 1 : d;
+        (p === 'B' ? bw : p === 'W' ? ww : tw)[d]++; dated++;
+      }
+      const done = new Float32Array(nb); for (let i = 0; i < nb; i++) done[i] = bw[i] + ww[i] + tw[i];
+      series = { t0, nb, black: bw, white: ww, tie: tw, dated, undated: B + W + T - dated, avg: trailingAvg(done, 7) };
+    }
+    return { n, total: r.m.length, B, W, T, open, involved: P, maxAsg, perf, maxPerf, diff, playerBins, groups, series };
+  }
+  /* Tournament-wide: who has left, and (approximately, see above) when. */
+  function playersGoneDashboard(M, now) {
+    if (!M || !M.players || !M.players.length) return null;
+    now = now || M.now || Date.now();
+    const ri0 = (M.roundInfo || []).find(x => x.start);
+    const t0 = ri0 ? ri0.start : (M.t && M.t.started) || null;
+    let dq = 0, wd = 0;
+    const dqSet = new Set(), wdSet = new Set();
+    for (const p of M.players) { if (p.dq) { dq++; dqSet.add(p.id); } else if (p.resigned) { wd++; wdSet.add(p.id); } }
+    const out = { total: M.players.length, dq, withdrew: wd, playing: M.players.length - dq - wd, series: null };
+    if (!t0 || t0 >= now || !(dq + wd)) return out;
+    const dqAt = new Map(), wdAt = new Map();
+    for (const g of M.games.values()) {
+      if (!g.ended || g.annulled || !g.outcome) continue;
+      const loser = g.blackLost && !g.whiteLost ? g.black : g.whiteLost && !g.blackLost ? g.white : null;
+      if (!loser) continue;
+      const o = g.outcome;
+      if (dqSet.has(loser.id) && /^timeout/i.test(o)) { const c = dqAt.get(loser.id); if (c === undefined || g.ended < c) dqAt.set(loser.id, g.ended); }
+      else if (wdSet.has(loser.id) && /^resignation/i.test(o)) { const c = wdAt.get(loser.id); if (c === undefined || g.ended < c) wdAt.set(loser.id, g.ended); }
+    }
+    const nb = dayBuckets(t0, now), dd = new Float32Array(nb), wdd = new Float32Array(nb);
+    const put = (map, arr) => { for (const t of map.values()) { let d = Math.floor((t - t0) / DAY); d = d < 0 ? 0 : d >= nb ? nb - 1 : d; arr[d]++; } };
+    put(dqAt, dd); put(wdAt, wdd);
+    const cum = a => { const c = new Float32Array(a.length); let s = 0; for (let i = 0; i < a.length; i++) { s += a[i]; c[i] = s; } return c; };
+    out.series = { t0, nb, dqCum: cum(dd), wdCum: cum(wdd), dqAvg: trailingAvg(dd, 7), wdAvg: trailingAvg(wdd, 7), dqDated: dqAt.size, wdDated: wdAt.size };
+    return out;
+  }
+
   /* ---------- go board replay for thumbnails ---------- */
   function boardPosition(g, upto) {
     const W = g.width || 19, H = g.height || 19;
@@ -1500,7 +1600,7 @@ const OGS = (function () {
   }
 
   return { esc, num, intId, rankLabel, ratingToRank, rankFromRatings, fmtDur, fmtDate, fmtInt, quantile, median, parseResult, analyze, getGame, getFull,
-    stats, listeners, dropQueued, gameWinner, boardPosition, activeBetween, wallForActive, gameClockState, predict, predictAnalog, buildPool, vacPolicy, ASSUME, BACKTEST, DAY, YEAR, HOUR, Cancelled,
+    stats, listeners, dropQueued, gameWinner, boardPosition, activeBetween, wallForActive, gameClockState, roundDashboard, playersGoneDashboard, predict, predictAnalog, buildPool, vacPolicy, ASSUME, BACKTEST, DAY, YEAR, HOUR, Cancelled,
     configure, configureFromPage, detectServer, pageDirUrl, resourceUrl, cacheReady, cacheGet, cacheSet, cacheGetMany, cacheStats, cacheClear, pickEvictions,
     startFill, startServerSync, refreshPrediction, refreshPredictionAsync, predictionGate, predWorkerSource, predItem, predWorkerStats: () => ({ ...PRED.stats, lastCost: PRED.lastCost, worker: PRED.stats.worker, failed: PRED.failed }), attachGame, gameInventory, slimGame, localParts };
 })();

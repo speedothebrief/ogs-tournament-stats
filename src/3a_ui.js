@@ -4,7 +4,7 @@
   if (typeof document === 'undefined') return;
   const { esc, fmtDur, fmtDate, fmtInt, rankLabel, parseResult, DAY } = OGS;
   const $ = id => document.getElementById(id);
-  const S = { gen: 0, M: null, sel: null, playerTok: 0, roundSel: null, standFilter: '', standLimit: 300, holdAll: false, roundFilter: '', records: null, modalTok: 0 };
+  const S = { gen: 0, M: null, sel: null, playerTok: 0, roundSel: null, standFilter: '', standLimit: 300, holdAll: false, roundFilter: '', records: null, modalTok: 0, dashRound: null, dashMemo: null };
   const TYPE = { s_mcmahon: 'Simultaneous McMahon', mcmahon: 'McMahon', roundrobin: 'Round Robin', s_elimination: 'Simultaneous Elimination', s_title: 'Title Tournament', swiss: 'Swiss', elimination: 'Single Elimination', double_elimination: 'Double Elimination', opengotha: 'OpenGotha' };
   const isCur = gen => gen === S.gen;
   const plink = (id, name) => `<a href="#" data-player="${Number(id)}">${esc(name)}</a>`;
@@ -128,6 +128,7 @@
       const step = fn => { const t = performance.now(); try { fn(); } catch (e) { console.warn('Update:', e); } own += performance.now() - t; return new Promise(r => setTimeout(r, 0)); };
       try {
         if (S.M.prediction) await step(renderPrediction);
+        if (isCur(gen)) await step(renderDash);
         if (isCur(gen)) await step(renderVisuals);
         if (isCur(gen)) await step(renderTrophies);
       } finally { heavyBusy = false; heavyCost = own; heavyLast = Date.now(); }
@@ -255,7 +256,7 @@
     if (!id) { setStatus('Enter a tournament ID (e.g. 59567) or an online-go.com/tournament/… URL.', 'error'); return; }
     const gen = ++S.gen;
     OGS.dropQueued(() => true);
-    Object.assign(S, { M: null, sel: null, roundSel: null, standFilter: '', holdAll: false, roundFilter: '', records: null, standLimit: 300 });
+    Object.assign(S, { M: null, sel: null, roundSel: null, standFilter: '', holdAll: false, roundFilter: '', records: null, standLimit: 300, dashRound: null, dashMemo: null });
     S.playerTok++;
     setHash(id);
     startLoading(gen);
@@ -284,9 +285,9 @@
           if (stage === 'tournament') renderOverview();
           if (stage === 'rounds') { S.records = buildRecords(M); renderOverview(); }
           if (stage === 'roundinfo') renderRounds();
-          if (stage === 'players') { renderStandings(); renderRounds(); renderVisuals(); renderTrophies(); renderOverview(); if (S.sel) renderPlayer(S.sel); }
-          if (stage === 'prediction') { renderPrediction(); renderRounds(); renderVisuals(); renderTrophies(); }
-          if (stage === 'done') { renderOverview(); renderVisuals(); renderTrophies(); }
+          if (stage === 'players') { renderStandings(); renderRounds(); renderDash(); renderVisuals(); renderTrophies(); renderOverview(); if (S.sel) renderPlayer(S.sel); }
+          if (stage === 'prediction') { renderPrediction(); renderRounds(); renderDash(); renderVisuals(); renderTrophies(); }
+          if (stage === 'done') { renderOverview(); renderDash(); renderVisuals(); renderTrophies(); }
         }
       });
       if (isCur(gen)) {
