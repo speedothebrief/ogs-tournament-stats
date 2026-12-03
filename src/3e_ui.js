@@ -54,7 +54,7 @@
     return `<div class="small">${arr.map(([k, v]) => `<div style="display:flex;align-items:center;gap:8px;margin:3px 0"><span style="width:100px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis" title="${esc(countryName(k))}">${flag(k)} ${esc(String(k).toUpperCase())}</span><div style="flex:1;background:rgba(255,255,255,.04);border-radius:3px"><div style="width:${(v / mx * 100).toFixed(1)}%;background:#58a6ff;height:12px;border-radius:3px;opacity:.75"></div></div><span class="muted" style="width:44px;text-align:right">${v}</span></div>`).join('')}</div><div class="muted small">${c.size} countries/regions, using OGS country codes (some are custom).</div>`;
   }
   function highlights(M) {
-    const fin = [...M.games.values()].filter(g => g.ended && !g.annulled && g.round != null && g.started);
+    const fin = [...M.games.values()].filter(g => g.ended && g.round != null && g.started);
     const totalGames = M.rounds ? M.rounds.reduce((s, r) => s + r.m.length, 0) : 0;
     let s = '';
     if (!fin.length) s += '<div class="muted">No finished games loaded yet.</div>';
@@ -67,7 +67,7 @@
       const shortestBoth = both.length ? both.slice().sort((a, b) => a.moves.length - b.moves.length || (a.ended - a.started) - (b.ended - b.started))[0] : null;
       const resigns = fin.map(g => ({ g, who: resignedBy(g) })).filter(x => x.who);
       const fewestResign = resigns.length ? resigns.slice().sort((a, b) => a.g.moves.length - b.g.moves.length || a.g.ended - b.g.ended)[0] : null;
-      const upsetOf = g => { const w = OGS.gameWinner(g); if (w !== 'black' && w !== 'white') return -99; const Wn = g[w], Ls = g[w === 'black' ? 'white' : 'black']; return (Ls.rank != null && Wn.rank != null) ? Math.floor(Ls.rank) - Math.floor(Wn.rank) : -99; };
+      const upsetOf = g => { const w = OGS.gameWinner(g); if (w !== 'black' && w !== 'white') return -99; const Wr = OGS.sideRank(M, g[w]).rank, Lr = OGS.sideRank(M, g[w === 'black' ? 'white' : 'black']).rank; return (Lr != null && Wr != null) ? Math.floor(Lr) - Math.floor(Wr) : -99; };
       const upset = top(upsetOf), ug = upsetOf(upset);
       const maxMove = g => g.moves.reduce((m, x) => Math.max(m, x[2]), 0);
       const slowMove = top(maxMove);
@@ -80,7 +80,7 @@
         ${quick ? card('Quickest game (30+ moves)', quick, fmtDur(quick.ended - quick.started), quick.outcome) : ''}
         ${shortestBoth ? card('Shortest game where both players played at least one stone', shortestBoth, `${shortestBoth.moves.length} moves`, fmtDur(shortestBoth.ended - shortestBoth.started)) : ''}
         ${fewestResign ? card('Fewest moves until a resignation', fewestResign.g, `${fewestResign.g.moves.length} moves`, `${fewestResign.g[fewestResign.who].username} resigned · ${fmtDate(fewestResign.g.ended)}`) : ''}
-        ${ug > 0 ? card('Biggest upset', upset, `${ug} rank${ug === 1 ? '' : 's'} apart`, `${rankLabel(upset[uw].rank)} beat ${rankLabel(upset[uw === 'black' ? 'white' : 'black'].rank)}`) : ''}
+        ${ug > 0 ? card('Biggest upset', upset, `${ug} rank${ug === 1 ? '' : 's'} apart`, `${rankLabel(OGS.sideRank(M, upset[uw]).rank)} beat ${rankLabel(OGS.sideRank(M, upset[uw === 'black' ? 'white' : 'black']).rank)}`) : ''}
         ${card('Slowest single move', slowMove, fmtDur(maxMove(slowMove)), 'often a vacation')}
         <div class="hl"><div class="t">How games ended</div><div class="v" style="font-size:.95rem">${Object.entries(outcomes).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${esc(k)} ${(v / fin.length * 100).toFixed(0)}%`).join(' · ')}</div></div></div>`;
     }

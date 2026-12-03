@@ -3,7 +3,7 @@
 const fsp = require('fs/promises');
 const path = require('path');
 const { EventEmitter } = require('events');
-const { cacheKey, tournamentIdFromPath } = require('./ogs');
+const { cacheKey, tournamentIdFromPath, isTermGame } = require('./ogs');
 
 function intId(x) {
   const n = parseInt(x, 10);
@@ -125,14 +125,27 @@ function createCrawler({ store, limiter, dataDir, refreshMs, minForceMs, now }) 
     return (m.ts || 0) < job.cycleStartedAt;
   }
 
-  /* fetch + store, shared: the crawl and a browser asking for the same record at the same moment make one OGS request and one write */
+  /* fetch + store, shared: the crawl and a browser asking for the same record at the same moment make one OGS request and one write.
+     Games (1.5.1): a record stored from termination-api carries its ETag; re-checking it sends If-None-Match, and a 304 keeps the stored
+     body (it is the same game state) with a new timestamp. Only a termination-shaped record ever has an ETag, so a 304 can never pair a
+     new-shape ETag with an old api/v1 body; an api/v1 record (cached before 1.5.1) is simply replaced by a full fetch when it is due. */
   const fetching = new Map();
   function fetchAndStore(path, priority) {
     if (fetching.has(path)) return fetching.get(path);
     const key = cacheKey(path);
     const p = (async () => {
-      const data = await limiter.fetchPath(path, { priority });
-      if (key) await store.put(key, data);
+      const isGame = !!key && key.startsWith('g:');
+      const meta = isGame ? store.info(key) : null;
+      const etag = meta && meta.etag ? meta.etag : null;
+      let r = await limiter.fetchPath(path, { priority, meta: isGame, etag });
+      if (r && r.__ogsMeta && r.notModified) {
+        const prev = await store.get(key, { peek: true });
+        if (prev && isTermGame(prev.d)) { await store.put(key, prev.d, undefined, { etag: r.etag || etag }); return prev.d; }
+        r = await limiter.fetchPath(path, { priority, meta: true }); // no usable stored body: ask again, unconditionally
+      }
+      const data = r && r.__ogsMeta ? r.body : r;
+      const newEtag = r && r.__ogsMeta && r.etag && isTermGame(data) ? r.etag : null;
+      if (key) await store.put(key, data, undefined, newEtag ? { etag: newEtag } : undefined);
       return data;
     })().finally(() => fetching.delete(path));
     fetching.set(path, p);

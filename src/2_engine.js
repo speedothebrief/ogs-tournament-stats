@@ -644,7 +644,16 @@ const OGS = (function () {
     return { current_player: c.current_player, last_move: c.last_move, expiration: c.expiration, paused_since: c.paused_since, stone_removal_expiration: c.stone_removal_expiration,
       black_time: pt(c.black_time), white_time: pt(c.white_time), black_player_id: c.black_player_id, white_player_id: c.white_player_id };
   }
+  /* A game record comes in one of two shapes, and a record is always wholly one or the other:
+       - api/v1/games/<id> (all records cached before 1.5.1, and what browser-only mode fetches): top-level started/ended ISO strings,
+         black_lost/white_lost, annulled, historical_ratings, and the live game state under `gamedata`;
+       - termination-api/game/<id> (what the cache server fetches from 1.5.1): the live game state itself at the top level
+         (game_id, start_time/end_time in seconds, winner, tournament_round, clock, moves, ...). No annulled flag and no ratings.
+     Both slim to the same object. A side's rank here is only a fallback: the app shows each player's CURRENT rank from the
+     tournament's player list (sideRank below), so it is the same whichever shape the record came in. */
+  function isTermGame(g) { return !!g && !g.gamedata && g.game_id != null && !('historical_ratings' in g); }
   function slimGame(g) {
+    if (isTermGame(g)) return slimTermGame(g);
     const gd = g.gamedata || {};
     const hr = g.historical_ratings || {};
     const side = c => { const p = (g.players || {})[c] || {}; const h = hr[c] || {}; const rr = rankFromRatings(h.ratings);
@@ -657,6 +666,33 @@ const OGS = (function () {
       clock: ended ? null : slimClock(gd.clock), pause_control: ended ? null : (gd.pause_control || null), paused_since: gd.paused_since || null,
       tc: gd.time_control || null, weekends: !!(g.pause_on_weekends || (gd.time_control && gd.time_control.pause_on_weekends)),
       disableVac: !!gd.disable_vacation, src: 'game' };
+  }
+  /* termination-api/game/<id>. Same fields as v1's `gamedata` (verified key for key on live games), plus tournament_id/tournament_round.
+     Who lost comes from `winner` (a player id): v1's black_lost/white_lost were exactly "winner is the other player" on every cached
+     59567 game. A finished game whose winner is neither player (a tie) gets neither flag set, which gameWinner reads as a tie. */
+  function slimTermGame(j) {
+    const pl = j.players || {};
+    const bId = j.black_player_id || (pl.black || {}).id, wId = j.white_player_id || (pl.white || {}).id;
+    const side = (c, id) => ({ id, username: (pl[c] || {}).username || '?', country: undefined, rank: num((pl[c] || {}).rank), provisional: false });
+    const ended = j.end_time ? j.end_time * 1000 : (j.phase === 'finished' ? (j.clock && Number(j.clock.last_move)) || null : null);
+    const winner = num(j.winner);
+    const fin = ended != null;
+    return { id: j.game_id, round: j.tournament_round, started: j.start_time ? j.start_time * 1000 : null, ended,
+      outcome: j.outcome || '', annulled: false,
+      blackLost: fin && winner != null && winner === wId, whiteLost: fin && winner != null && winner === bId,
+      black: side('black', bId), white: side('white', wId), width: j.width, height: j.height, handicap: j.handicap || 0, komi: num(j.komi),
+      moves: slimMoves(j.moves), initial: j.initial_state || null, initialPlayer: j.initial_player || 'black', phase: j.phase || (fin ? 'finished' : 'play'),
+      clock: fin ? null : slimClock(j.clock), pause_control: fin ? null : (j.pause_control || null), paused_since: j.paused_since || null,
+      tc: j.time_control || null, weekends: !!(j.pause_on_weekends || (j.time_control && j.time_control.pause_on_weekends)),
+      disableVac: !!j.disable_vacation, src: 'game' };
+  }
+  /* Rank shown for a side of a game: the player's current rank from the tournament's player list (what the standings and the Player
+     view show), falling back to the rank stored with the game record only when the player is not in the list (or it has not loaded). */
+  function sideRank(M, s) {
+    if (!s) return { rank: null, provisional: true };
+    const p = M && M.playersById && M.playersById.get(s.id);
+    if (p && p.ranking != null) return { rank: p.ranking, provisional: !!(p.provisional || (p.dev != null && p.dev >= 160)), current: true };
+    return { rank: s.rank != null ? s.rank : null, provisional: s.provisional !== false, current: false };
   }
   function slimLiveFromFull(ag) {
     const j = ag.json || {};
@@ -1599,7 +1635,7 @@ const OGS = (function () {
      pass to the end. null for every other game. */
   function scoringTail(g, cumEnd, dur) {
     const mv = g.moves, n = mv.length;
-    if (n < 2 || !g.ended || g.annulled || !(mv[n - 1][0] < 0 && mv[n - 1][1] < 0 && mv[n - 2][0] < 0 && mv[n - 2][1] < 0)) return null;
+    if (n < 2 || !g.ended || !(mv[n - 1][0] < 0 && mv[n - 1][1] < 0 && mv[n - 2][0] < 0 && mv[n - 2][1] < 0)) return null;
     if (/timeout|resign|disqual|cancel|abandon/i.test(g.outcome || '')) return null;
     return Math.max(0, dur - cumEnd);
   }
@@ -1658,8 +1694,11 @@ const OGS = (function () {
   }
 
   /* winner of a fetched game */
+  /* Who won, as the tournament counts it. OGS's `annulled` flag only means the game did not change ratings: in the round tables
+     such games keep their result (all 106 annulled games in a 459-game 59567 sample have the same winner there), and the
+     termination-api records (1.5.1) do not carry the flag at all. So it is not used for results or stats (from 1.5.1). */
   function gameWinner(g) {
-    if (!g.ended || g.annulled) return null;
+    if (!g.ended) return null;
     if (g.blackLost && !g.whiteLost) return 'white';
     if (g.whiteLost && !g.blackLost) return 'black';
     return 'tie';
@@ -1750,7 +1789,7 @@ const OGS = (function () {
     if (!t0 || t0 >= now || !(dq + wd)) return out;
     const dqAt = new Map(), wdAt = new Map();
     for (const g of M.games.values()) {
-      if (!g.ended || g.annulled || !g.outcome) continue;
+      if (!g.ended || !g.outcome) continue;
       const loser = g.blackLost && !g.whiteLost ? g.black : g.whiteLost && !g.blackLost ? g.white : null;
       if (!loser) continue;
       const o = g.outcome;
@@ -1941,6 +1980,6 @@ const OGS = (function () {
     stats, listeners, dropQueued, gameWinner, boardPosition, activeBetween, wallForActive, gameClockState, roundDashboard, playersGoneDashboard, packHistory, histIdxAt, rankDistribution, rankColumns, rankSummary, rankGames, rankTable, RK_DEFAULTS, ratingUrls, ratingStatus, pullRatings, pullPlayerRating, predict, predictAnalog, buildPool, vacPolicy, ASSUME, BACKTEST, DAY, YEAR, HOUR, Cancelled,
     refreshState, refreshNow, markRefreshed, forgetOpenData,
     configure, configureFromPage, detectServer, pageDirUrl, resourceUrl, cacheReady, cacheGet, cacheSet, cacheGetMany, cacheStats, cacheClear, pickEvictions,
-    startFill, startServerSync, refreshPrediction, refreshPredictionAsync, predictionGate, predWorkerSource, predItem, predWorkerStats: () => ({ ...PRED.stats, lastCost: PRED.lastCost, worker: PRED.stats.worker, failed: PRED.failed }), attachGame, gameInventory, slimGame, slimPlayersPage, slimPlayersAll, getPlayers, localParts };
+    startFill, startServerSync, refreshPrediction, refreshPredictionAsync, predictionGate, predWorkerSource, predItem, predWorkerStats: () => ({ ...PRED.stats, lastCost: PRED.lastCost, worker: PRED.stats.worker, failed: PRED.failed }), attachGame, gameInventory, slimGame, slimTermGame, isTermGame, sideRank, slimPlayersPage, slimPlayersAll, getPlayers, localParts };
 })();
 if (typeof module !== 'undefined') module.exports = OGS;

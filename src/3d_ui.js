@@ -113,7 +113,7 @@
       const res = w == null ? 'annulled' : w === 'tie' ? 't' : (w === 'black') === meBlack ? 'w' : 'l';
       const blackFirst = g.initialPlayer !== 'white';
       const myT = g.moves.filter((m, i) => ((i % 2 === 0) === blackFirst) === meBlack).map(m => m[2]).filter(t => t > 0);
-      return { g, me, opp, res, dur: g.ended - g.started, myMed: myT.length ? OGS.median(myT) : null, rankGap: (opp.rank != null && me.rank != null) ? Math.floor(opp.rank) - Math.floor(me.rank) : null };
+      return { g, me, opp, res, dur: g.ended - g.started, myMed: myT.length ? OGS.median(myT) : null, rankGap: (() => { const o = OGS.sideRank(M, opp).rank, m = OGS.sideRank(M, me).rank; return o != null && m != null ? Math.floor(o) - Math.floor(m) : null; })() };
     });
     const by = (f, dir) => mine.slice().sort((a, b) => dir * (f(a) - f(b)))[0];
     const longest = by(x => x.dur, -1), shortest = by(x => x.dur, 1), most = by(x => x.g.moves.length, -1);
@@ -125,11 +125,11 @@
     const outcomes = {};
     mine.forEach(x => { const k = /point/.test(x.g.outcome || '') ? 'Counted' : (x.g.outcome || 'Other'); outcomes[k] = (outcomes[k] || 0) + 1; });
     const meds = mine.map(x => x.myMed).filter(v => v != null);
-    const card = (t, x, v, extra) => x ? `<div class="hl" data-game="${Number(x.g.id)}"><div class="t">${esc(t)}</div><div class="v">${esc(v)}</div><div class="small muted">${extra || `vs ${esc(x.opp.username)} (${esc(rankLabel(x.opp.rank))}) · R${esc(x.g.round)} · ${x.res === 'w' ? 'won' : x.res === 'l' ? 'lost' : x.res === 't' ? 'tie' : 'annulled'}`}</div></div>` : '';
+    const card = (t, x, v, extra) => x ? `<div class="hl" data-game="${Number(x.g.id)}"><div class="t">${esc(t)}</div><div class="v">${esc(v)}</div><div class="small muted">${extra || `vs ${esc(x.opp.username)} (${esc(rankLabel(OGS.sideRank(M, x.opp).rank))}) · R${esc(x.g.round)} · ${x.res === 'w' ? 'won' : x.res === 'l' ? 'lost' : x.res === 't' ? 'tie' : 'annulled'}`}</div></div>` : '';
     let s = `<div class="muted" style="margin-bottom:8px">Based on ${mine.length} finished game${mine.length === 1 ? '' : 's'}${list.length > CAP ? ` (the latest ${CAP} of ${list.length})` : ''}. Ranks are each player's rank when the game was played.</div><div class="hl-grid">
       ${card('Longest game', longest, fmtDur(longest.dur))}${card('Quickest game', shortest, fmtDur(shortest.dur))}${card('Most moves', most, most.g.moves.length + ' moves')}
       ${shortestBoth ? card('Shortest game where both players played at least one stone', shortestBoth, `${shortestBoth.g.moves.length} moves · ${fmtDur(shortestBoth.dur)}`) : ''}
-      ${fewestResign ? card('Fewest moves until a resignation', fewestResign, `${fewestResign.g.moves.length} moves`, `${esc(fewestResign.g[fewestResign.who].username)} resigned · ${esc(fmtDate(fewestResign.g.ended))} · vs ${esc(fewestResign.opp.username)} (${esc(rankLabel(fewestResign.opp.rank))}) · R${esc(fewestResign.g.round)}`) : ''}
+      ${fewestResign ? card('Fewest moves until a resignation', fewestResign, `${fewestResign.g.moves.length} moves`, `${esc(fewestResign.g[fewestResign.who].username)} resigned · ${esc(fmtDate(fewestResign.g.ended))} · vs ${esc(fewestResign.opp.username)} (${esc(rankLabel(OGS.sideRank(M, fewestResign.opp).rank))}) · R${esc(fewestResign.g.round)}`) : ''}
       ${ups.length ? card('Biggest upset win', ups[0], `beat a player ${ups[0].rankGap} rank${ups[0].rankGap === 1 ? '' : 's'} stronger`) : ''}
       <div class="hl"><div class="t">Typical time per own move</div><div class="v">${esc(meds.length ? fmtDur(OGS.median(meds)) : '—')}</div><div class="small muted">median across these games</div></div>
       <div class="hl"><div class="t">How games ended</div><div class="v" style="font-size:.95rem">${Object.entries(outcomes).map(([k, v]) => `${esc(k)}: ${v}`).join(' · ')}</div></div></div>`;

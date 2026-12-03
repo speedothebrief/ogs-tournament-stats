@@ -80,8 +80,8 @@
       const mover = cs.cpColor ? esc(gm[cs.cpColor].username) : '?';
       const gp = prec(g.p90 - g.p10);
       s += `<tr class="clickable" data-game="${Number(gm.id)}"><td>${glink(gm.id)}</td>
-        <td>${plink(gm.black.id, gm.black.username)}<br><span class="muted small">${esc(rankLabel(gm.black.rank))}</span></td>
-        <td>${plink(gm.white.id, gm.white.username)}<br><span class="muted small">${esc(rankLabel(gm.white.rank))}</span></td>
+        <td>${plink(gm.black.id, gm.black.username)}<br><span class="muted small">${esc(rankLabel(OGS.sideRank(M, gm.black).rank))}</span></td>
+        <td>${plink(gm.white.id, gm.white.username)}<br><span class="muted small">${esc(rankLabel(OGS.sideRank(M, gm.white).rank))}</span></td>
         <td>${gm.moves.length}</td><td>${mover}<br><span class="muted small">idle ${esc(fmtDur(cs.idle))}</span> ${badge(h)}</td>
         <td>${cs.noClock ? 'no limit' : esc(fmtDur(cs.clockLeft))}</td>
         <td>${cs.vacAllowed ? esc(vacOf(gm.black.id) + ' / ' + vacOf(gm.white.id)) : '<span class="muted">disabled</span>'}</td>

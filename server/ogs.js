@@ -48,12 +48,21 @@ function cacheKey(path) {
   return null;
 }
 
-/* Where an allowed path is fetched from. Everything is api/v1 except the whole player list, which api/v1 only answers with a redirect
-   to the termination API: it is requested there directly (one request instead of a 303 + the request). */
-function upstreamUrl(norm) {
+/* Where an allowed path is fetched from. Everything is api/v1 except:
+     - the whole player list, which api/v1 only answers with a redirect to the termination API: requested there directly (1.5.0);
+     - a game (1.5.1): termination-api/game/<id>, the endpoint OGS's maintainer points API users to (smaller, cheaper for OGS, and it
+       sends an ETag so an unchanged open game can be re-checked with a 0-byte 304). gameApi 'v1' (env OGS_GAME_API=v1) goes back to
+       api/v1/games/<id>. The cache key stays g:<id> either way; the record's shape tells which one it is (see slimGame). */
+function upstreamUrl(norm, gameApi) {
   let m;
   if ((m = /^tournaments\/(\d+)\/players\/all$/.exec(norm))) return OGS_TERM + 'tournament/' + m[1] + '/players';
+  if (gameApi !== 'v1' && (m = /^games\/(\d+)$/.exec(norm))) return OGS_TERM + 'game/' + m[1];
   return OGS_API + norm;
+}
+
+/* A game record in the termination-api shape (the live game object itself: game_id at the top, no gamedata / historical_ratings). */
+function isTermGame(d) {
+  return !!d && typeof d === 'object' && !d.gamedata && d.game_id != null && !('historical_ratings' in d);
 }
 
 /* Is this a body worth storing for that path? Only the bulk player list is checked (a map of player id -> entry): a bad shape is not
@@ -78,6 +87,7 @@ function tournamentIdFromPath(path) {
 }
 
 function createLimiter(opts = {}) {
+  const gameApi = opts.gameApi === 'v1' ? 'v1' : 'term';
   const L = {
     capacity: opts.capacity || 40,
     tokens: opts.capacity || 40,
@@ -92,6 +102,7 @@ function createLimiter(opts = {}) {
     done: 0,
     failed: 0,
     throttled: 0,
+    notModified: 0,
     seq: 0
   };
   const inflight = new Map();
@@ -124,15 +135,24 @@ function createLimiter(opts = {}) {
   }
 
   // asText: the body is returned as a string (rating histories); otherwise it is parsed as JSON.
-  async function fetchJson(url, timeout, asText) {
+  // etag: sent as If-None-Match; a 304 comes back as { status: 304, ok: true, notModified: true }. The response's ETag is returned too.
+  async function fetchJson(url, timeout, asText, etag, hops = 0) {
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), timeout);
     try {
       const res = await fetch(url, {
         signal: ctl.signal,
-        headers: { Accept: asText ? 'text/plain, */*' : 'application/json', 'User-Agent': UA },
+        headers: Object.assign({ Accept: asText ? 'text/plain, */*' : 'application/json', 'User-Agent': UA }, etag ? { 'If-None-Match': etag } : {}),
+        // With If-None-Match, fetch's default cache mode adds "Cache-Control: no-cache" + "Pragma: no-cache", and OGS then always answers
+        // 200 (verified live: 200 from Node, 304 from curl, same ETag). Mode 'no-cache' sends "Cache-Control: max-age=0" instead: 304.
+        ...(etag ? { cache: 'no-cache' } : {}),
         redirect: 'manual'
       });
+      const resEtag = (res.headers && typeof res.headers.get === 'function' && res.headers.get('etag')) || null;
+      if (res.status === 304) { // Not Modified (only ever asked for with an ETag): the stored body is still current
+        if (etag) return { status: 304, ok: true, notModified: true, body: null, etag: resEtag || etag };
+        return { status: 304, ok: false, body: null, etag: resEtag };
+      }
       // Refuse to follow a redirect off the OGS API / termination API
       if (res.status >= 300 && res.status < 400) {
         const loc = res.headers.get('location') || '';
@@ -142,20 +162,22 @@ function createLimiter(opts = {}) {
           e.status = 502;
           throw e;
         }
-        return fetchJson(abs.href, timeout, asText);
+        if (hops >= 3) { const e = new Error('Too many redirects from OGS'); e.status = 502; throw e; }
+        return fetchJson(abs.href, timeout, asText, etag, hops + 1);
       }
+
       const text = await res.text();
       let body = null;
       if (asText) body = text;
       else if (text) { try { body = JSON.parse(text); } catch (e) { body = null; } }
-      return { status: res.status, ok: res.ok, body };
+      return { status: res.status, ok: res.ok, body, etag: resEtag };
     } finally { clearTimeout(timer); }
   }
 
   async function run(item) {
     try {
       let r;
-      try { r = await fetchJson(item.url, item.timeout, item.text); }
+      try { r = await fetchJson(item.url, item.timeout, item.text, item.etag); }
       catch (e) {
         item.tries++;
         if (item.tries <= 2) { item.seq = ++L.seq; L.queue.push(item); return; }
@@ -184,20 +206,22 @@ function createLimiter(opts = {}) {
       }
       L.done++;
       L.rate = Math.min(L.baseRate, L.rate * 1.03);
-      item.resolve(r.body);
+      if (r.notModified) L.notModified++;
+      item.resolve(item.meta ? { __ogsMeta: true, body: r.body, etag: r.etag || null, notModified: !!r.notModified } : r.body);
     } finally {
       L.active--;
       pump();
     }
   }
 
-  function enqueue(url, { priority = 5, timeout = 20000, text = false } = {}) {
+  function enqueue(url, { priority = 5, timeout = 20000, text = false, etag = null, meta = false } = {}) {
     return new Promise((resolve, reject) => {
-      L.queue.push({ url, priority, timeout, text, resolve, reject, tries: 0, seq: ++L.seq });
+      L.queue.push({ url, priority, timeout, text, etag, meta, resolve, reject, tries: 0, seq: ++L.seq });
       pump();
     });
   }
 
+  /* opts.meta: resolve { __ogsMeta, body, etag, notModified } instead of the body; opts.etag: conditional request (If-None-Match). */
   function fetchPath(path, opts = {}) {
     const norm = normalizeApiPath(path);
     if (!norm) {
@@ -206,12 +230,14 @@ function createLimiter(opts = {}) {
       return Promise.reject(e);
     }
     const key = cacheKey(norm);
-    const inflightKey = key || norm;
+    const inflightKey = (opts.meta ? 'meta|' + (opts.etag || '') + '|' : '') + (key || norm);
     if (inflight.has(inflightKey)) return inflight.get(inflightKey);
-    const p = enqueue(upstreamUrl(norm), { priority: opts.priority, timeout: opts.timeout || (norm.endsWith('/rounds') ? 45000 : norm.endsWith('/players/all') ? 60000 : 20000) })
-      .then(body => {
-        if (!validBody(norm, body)) { const e = new Error('Unexpected response shape from OGS for ' + norm); e.status = 502; throw e; }
-        return body;
+    const p = enqueue(upstreamUrl(norm, gameApi), { priority: opts.priority, etag: opts.etag || null, meta: !!opts.meta,
+      timeout: opts.timeout || (norm.endsWith('/rounds') ? 45000 : norm.endsWith('/players/all') ? 60000 : 20000) })
+      .then(res => {
+        const body = res && res.__ogsMeta ? res.body : res;
+        if (!(res && res.notModified) && !validBody(norm, body)) { const e = new Error('Unexpected response shape from OGS for ' + norm); e.status = 502; throw e; }
+        return res;
       })
       .finally(() => inflight.delete(inflightKey));
     inflight.set(inflightKey, p);
@@ -240,6 +266,8 @@ function createLimiter(opts = {}) {
       done: L.done,
       failed: L.failed,
       throttled: L.throttled,
+      notModified: L.notModified,
+      gameApi,
       rate: L.rate,
       pausedUntil: L.pausedUntil,
       retryIn: Math.max(0, L.pausedUntil - Date.now())
@@ -249,4 +277,4 @@ function createLimiter(opts = {}) {
   return { fetchPath, fetchRatingHistory, enqueue, stats, inflight };
 }
 
-module.exports = { normalizeApiPath, cacheKey, tournamentIdFromPath, createLimiter, ratingHistoryUrl, upstreamUrl, validBody, OGS_API, OGS_TERM };
+module.exports = { normalizeApiPath, cacheKey, tournamentIdFromPath, createLimiter, ratingHistoryUrl, upstreamUrl, validBody, isTermGame, OGS_API, OGS_TERM };

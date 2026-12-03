@@ -140,19 +140,22 @@ const asc = a => a.slice().sort();
   /* 6. the real server over HTTP: REFRESH_HOURS / REFRESH_MIN_MINUTES env, the refresh endpoint, X-OGS-Tournament, restart */
   {
     const stub = '/tmp/refresh-fetch-stub.js'; const log = '/tmp/refresh-fetch.log';
-    fs.writeFileSync(stub, `const fs=require('fs');global.fetch=async(u)=>{u=String(u);fs.appendFileSync(${JSON.stringify(log)},u+'\\n');const p=u.replace('https://online-go.com/api/v1/','');
-      const j=b=>({status:200,ok:true,headers:{get:()=>null},text:async()=>JSON.stringify(b)});
+    fs.writeFileSync(stub, `const fs=require('fs');global.fetch=async(u,o)=>{u=String(u);const inm=o&&o.headers&&o.headers['If-None-Match'];fs.appendFileSync(${JSON.stringify(log)},u+(inm?' (If-None-Match)':'')+'\\n');
+      const p=u.replace('https://online-go.com/api/v1/','').replace('https://online-go.com/termination-api/game/','tgame/').replace('https://online-go.com/termination-api/tournament/','ttour/');
+      const j=(b,et)=>({status:200,ok:true,headers:{get:k=>k==='etag'?(et||null):null},text:async()=>JSON.stringify(b)});
       if(p==='tournaments/7')return j({id:7,name:'Mock'});
       if(p==='tournaments/7/rounds')return j([{round_number:1,byes:[],matches:[{black:1,white:2,result:'B+1',gameid:10},{black:3,white:4,result:'',gameid:11}]}]);
+      if(p==='ttour/7/players')return j({1:{id:1,username:'a',ranking:20,points:0,rank:0,disqualified:0,resigned:0,eliminated:0}});
       if(/^tournaments\\/7\\/players/.test(p))return j({count:1,next:null,results:[{player:{id:1,username:'a',ranking:20}}]});
-      if(p==='games/10')return j({id:10,ended:'2026-01-01T00:00:00Z',gamedata:{phase:'finished',moves:[]}});
-      if(p==='games/11')return j({id:11,ended:null,gamedata:{phase:'play',moves:[]}});
+      if(p==='tgame/10')return j({game_id:10,phase:'finished',end_time:1767225600,winner:1,black_player_id:1,white_player_id:2,moves:[]},'W/"g10"');
+      if(p==='tgame/11'){if(inm==='W/"g11"')return {status:304,ok:false,headers:{get:k=>k==='etag'?'W/"g11"':null},text:async()=>''};return j({game_id:11,phase:'play',black_player_id:3,white_player_id:4,moves:[]},'W/"g11"');}
       if(/^players\\/\\d+\\/full$/.test(p))return j({user:{id:1},active_games:[]});
       return {status:404,ok:false,headers:{get:()=>null},text:async()=>'{}'};};`);
     const req = (port, p, method = 'GET', headers = {}) => new Promise((res, rej) => { const q = http.request({ host: '127.0.0.1', port, path: p, method, headers }, r => { const b = []; r.on('data', c => b.push(c)); r.on('end', () => res({ status: r.statusCode, headers: r.headers, body: Buffer.concat(b).toString() })); }); q.on('error', rej); q.end(); });
-    const calls = () => { try { return fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(u => u.replace('https://online-go.com/api/v1/', '')); } catch (e) { return []; } };
+    const calls = () => { try { return fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(u => u.replace('https://online-go.com/api/v1/', '').replace('https://online-go.com/termination-api/game/', 'games/').replace(/https:\/\/online-go\.com\/termination-api\/tournament\/(\d+)\/players/, 'tournaments/$1/players/all')); } catch (e) { return []; } };
     const clear = () => { try { fs.unlinkSync(log); } catch (e) {} };
-    let port = 18940; const launch = async (dir, env) => { port++; const p = spawn('node', ['-r', stub, path.join(__dirname, '..', 'server', 'server.js')], { env: Object.assign({}, process.env, { DATA_DIR: dir, PORT: String(port), STATIC_DIR: path.join(__dirname, '..') }, env), stdio: 'ignore' }); for (let i = 0; i < 100; i++) { try { await req(port, '/api/health'); break; } catch (e) { await sleep(100); } } return { p, port }; };
+    const kids = new Set(); process.on('exit', () => { for (const k of kids) try { k.kill('SIGKILL'); } catch (e) {} });
+    let port = 18940; const launch = async (dir, env) => { port++; const p = spawn('node', ['-r', stub, path.join(__dirname, '..', 'server', 'server.js')], { env: Object.assign({}, process.env, { DATA_DIR: dir, PORT: String(port), STATIC_DIR: path.join(__dirname, '..') }, env), stdio: 'ignore' }); kids.add(p); for (let i = 0; i < 100; i++) { try { await req(port, '/api/health'); break; } catch (e) { await sleep(100); } } return { p, port }; };
     const stop = s => new Promise(r => { s.p.on('exit', r); s.p.kill('SIGTERM'); });
     // env knobs
     for (const [env, hours, mins] of [[{}, 24, 60], [{ REFRESH_HOURS: '48', REFRESH_MIN_MINUTES: '15' }, 48, 15], [{ REFRESH_HOURS: 'junk', REFRESH_MIN_MINUTES: '-5' }, 24, 60]]) {
@@ -176,11 +179,12 @@ const asc = a => a.slice().sort();
     r = await req(s.port, '/api/v1/tournaments/7'); ok(r.headers['x-ogs-cache'] === 'HIT', 'after a restart (inside the window): HIT'); await sleep(200); eq(calls(), [], 'restart inside the window: nothing fetched');
     await sleep(3500); // the window is over
     r = await req(s.port, '/api/v1/tournaments/7'); ok(r.headers['x-ogs-cache'] === 'MISS', 'after the window: refreshed'); await sleep(1500);
-    const second = calls(); ok(second.includes('games/11') && second.includes('tournaments/7') && !second.includes('games/10'), 'after the window: open game refreshed, finished game not: ' + second.join(','));
+    const second = calls(); ok(second.includes('games/11 (If-None-Match)') && second.includes('tournaments/7') && !second.some(c => c.startsWith('games/10')), 'after the window: open game re-checked (conditional, its stored ETag), finished game not: ' + second.join(','));
     clear(); await sleep(2200); // minimum interval (2 s) is over, window (3 s since the refresh) is not necessarily
     r = await req(s.port, '/api/tournaments/7/refresh', 'POST', { 'X-OGS-Refresh': '1' }); ok(r.status === 202 || r.status === 200, 'refresh now after the minimum interval is accepted: ' + r.status);
     for (let i = 0; i < 40 && calls().length < 4; i++) await sleep(100); await sleep(300);
-    const forced = calls(); ok(forced.includes('games/11') && !forced.includes('games/10'), 'forced refresh: open game only: ' + forced.join(','));
+    const forced = calls(); ok(forced.some(c => c.startsWith('games/11')) && !forced.some(c => c.startsWith('games/10')), 'forced refresh: open game only: ' + forced.join(','));
+    const g11 = JSON.parse((await req(s.port, '/api/v1/games/11', 'GET', hdr)).body); ok(g11 && g11.game_id === 11 && g11.phase === 'play', 'after a 304 the stored game is still served');
     await stop(s);
   }
   console.log('refresh policy checks passed:', n);

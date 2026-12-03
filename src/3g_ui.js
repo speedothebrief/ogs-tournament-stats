@@ -81,7 +81,7 @@
     const M = S.M, el = $('sec-trophies');
     if (!el) return;
     if (!M || !M.t) { el.innerHTML = '<h2>Trophies</h2><div class="muted">Load a tournament to see who is in the running.</div>'; return; }
-    const fin = [...M.games.values()].filter(g => g.ended && !g.annulled && g.moves && g.started);
+    const fin = [...M.games.values()].filter(g => g.ended && g.moves && g.started);
     const totalGames = M.rounds ? M.rounds.reduce((s, r) => s + r.m.length, 0) : 0;
     const avg = new Map(), owl = new Map(), week = new Map(), marathon = new Map();
     const upset = new Map(), slayer = new Map(), photo = new Map(), slide = new Map();
@@ -97,7 +97,8 @@
       const w = OGS.gameWinner(g);
       if (w === 'black' || w === 'white') {
         const Wn = g[w], Ls = g[w === 'black' ? 'white' : 'black'];
-        const gap = (Ls.rank != null && Wn.rank != null) ? Math.floor(Ls.rank) - Math.floor(Wn.rank) : null;
+        const Lr = OGS.sideRank(M, Ls).rank, Wr = OGS.sideRank(M, Wn).rank;
+        const gap = (Lr != null && Wr != null) ? Math.floor(Lr) - Math.floor(Wr) : null;
         if (gap != null && gap >= 1) {
           bumpMax(upset, Wn.id, gap, { gid: g.id, beaten: Ls.username });
           bumpAdd(slayer, Wn.id, 1, { gid: g.id });

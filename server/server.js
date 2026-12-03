@@ -87,7 +87,7 @@ function log(...a) { console.log(new Date().toISOString(), ...a); }
 
 // Records are kept for a day past their TTL so the refresh gate can serve them for the whole window (see store.pickEvictions)
 const store = createStore(DATA_DIR, { cap: CACHE_CAP, staleGraceMs: REFRESH_MS + 24 * 3600e3 });
-const limiter = createLimiter();
+const limiter = createLimiter({ gameApi: process.env.OGS_GAME_API }); // games from termination-api (1.5.1); OGS_GAME_API=v1 for api/v1/games
 const crawler = createCrawler({ store, limiter, dataDir: DATA_DIR, refreshMs: REFRESH_MS, minForceMs: REFRESH_MIN_MS });
 const ratings = createRatings({ store, limiter, dataDir: DATA_DIR, log });
 

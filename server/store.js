@@ -45,6 +45,7 @@ function isFinishedGame(key, d) {
   if (!key || key[0] !== 'g' || !d || typeof d !== 'object') return false;
   if (d.ended) return true;
   if (d.gamedata && (d.gamedata.phase === 'finished' || d.gamedata.ended)) return true;
+  if (!d.gamedata && d.game_id != null && (d.phase === 'finished' || d.end_time)) return true; // termination-api shape (1.5.1)
   return false;
 }
 
@@ -88,7 +89,7 @@ function createStore(dataDir, opts = {}) {
         const rec = JSON.parse(raw);
         if (!rec || !isSafeKey(rec.key)) continue;
         const b = Buffer.byteLength(raw);
-        index.set(rec.key, { key: rec.key, exp: rec.exp || 0, at: rec.at || 0, ts: rec.ts || rec.at || 0, bytes: b });
+        index.set(rec.key, { key: rec.key, exp: rec.exp || 0, at: rec.at || 0, ts: rec.ts || rec.at || 0, bytes: b, etag: rec.etag || null });
         bytes += b;
       } catch (e) {
         try { await fsp.unlink(file); } catch (err) {}
@@ -152,7 +153,8 @@ function createStore(dataDir, opts = {}) {
     }
   }
 
-  async function put(key, d, ttl) {
+  /* opts.etag: the OGS ETag of this body (termination-api games), kept with the record for a conditional re-check (If-None-Match). */
+  async function put(key, d, ttl, opts = {}) {
     await readyP();
     if (!isSafeKey(key)) throw new Error('bad cache key');
     if (ttl == null) ttl = ttlFor(key, d);
@@ -166,6 +168,7 @@ function createStore(dataDir, opts = {}) {
     }
     const t = clock();
     const rec = { key, d, exp: ttl === Infinity ? 0 : t + ttl, at: t, ts: t };
+    if (opts.etag) rec.etag = String(opts.etag);
     const body = JSON.stringify(rec);
     rec.bytes = Buffer.byteLength(body);
     await evict(rec.bytes, key);
@@ -176,7 +179,7 @@ function createStore(dataDir, opts = {}) {
       await writeAtomic(fileOf(key), body);
     }
     if (existing) bytes -= existing.bytes || 0;
-    index.set(key, { key, exp: rec.exp, at: rec.at, ts: rec.ts, bytes: rec.bytes });
+    index.set(key, { key, exp: rec.exp, at: rec.at, ts: rec.ts, bytes: rec.bytes, etag: rec.etag || null });
     bytes += rec.bytes;
     return rec;
   }

@@ -89,7 +89,7 @@
     return false;
   }
   function resignedBy(g) {
-    if (!g || !g.ended || g.annulled) return null;
+    if (!g || !g.ended) return null;
     if (!/^resignation$/i.test(g.outcome || '')) return null;
     if (g.blackLost && !g.whiteLost) return 'black';
     if (g.whiteLost && !g.blackLost) return 'white';
