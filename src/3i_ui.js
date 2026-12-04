@@ -64,11 +64,17 @@
     rkRenderStatus();
     return st;
   }
+  /* New annulled markers (1.5.2) change the upset stats: redraw the views that show them. */
+  function annRedraw(M, v0, gen) {
+    if (S.M !== M || !isCur(gen) || (M.annVer || 0) === v0) return;
+    renderVisuals(); renderTrophies(); if (S.sel) renderPlayer(S.sel);
+  }
   async function rkPull() {
     const M = S.M, rk = S.rk; if (!M || !rkOK() || rk.pulling) return;
-    rk.pulling = true; const gen = S.gen;
+    rk.pulling = true; const gen = S.gen, av = M.annVer || 0;
     try { await OGS.pullRatings(M, { isCancelled: () => !isCur(gen), onBatch: () => rkSchedule() }); } catch (e) { /* the next poll tries again */ }
     rk.pulling = false; if (isCur(gen)) rkSchedule();
+    annRedraw(M, av, gen);
   }
   async function rkPoll(gen) { // while the server is collecting: pull what is there, then check again in a few seconds
     const rk = S.rk; if (!rk || rk.polling) return; rk.polling = true;
@@ -391,6 +397,7 @@
     if (rkHistOf(M, pid)) { rkRenderPlot(); rkRenderDrill(); return; }
     if (rk.perr && rk.perr.pid === pid) { rkRenderPlot(); return; } // an earlier try failed: the Try again button retries (page redraws must not hammer the server)
     rk.loading = pid; rkRenderPlot(); // shows "loading"
-    OGS.pullPlayerRating(M, pid).then(() => { if (rk.loading === pid) rk.loading = null; if (S.gen === gen && S.sel === pid && rkOK()) { rkRenderPlot(); rkRenderDrill(); } },
+    const av = M.annVer || 0;
+    OGS.pullPlayerRating(M, pid).then(() => { if (rk.loading === pid) rk.loading = null; if (S.gen === gen && S.sel === pid && rkOK()) { rkRenderPlot(); rkRenderDrill(); } annRedraw(M, av, gen); },
       err => { if (rk.loading === pid) rk.loading = null; if (S.gen === gen && S.sel === pid && rkOK()) { rk.perr = { pid, msg: String((err && err.message) || err) }; rkRenderPlot(); } });
   }

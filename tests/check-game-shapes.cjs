@@ -18,7 +18,7 @@ const fx = f => JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', f), 
   // 2. the same real game both ways slims to the same record, except: start/end times (OGS gives whole seconds: < 2 s), the rank stored
   //    with the record (not shown any more: see sideRank), country (not in the termination shape; the app takes it from the player list),
   //    and annulled (not in the termination shape: false). Open games: v1 sets black_lost and white_lost both true until the game ends.
-  const IGN = new Set(['started', 'ended', 'black', 'white', 'annulled', 'blackLost', 'whiteLost']);
+  const IGN = new Set(['started', 'ended', 'black', 'white', 'annulled', 'annulledKnown', 'blackLost', 'whiteLost']); // annulledKnown (1.5.2): only v1 records carry the flag
   for (const id of [82734520, 91435304, 91434439]) {
     const v1 = fx(`game${id}-v1.json`), tm = fx(`game${id}-term.json`);
     ok(isTermGame(tm) && !isTermGame(v1) && OGS.isTermGame(tm) && !OGS.isTermGame(v1), id + ': shape detection');
@@ -28,6 +28,7 @@ const fx = f => JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', f), 
     for (const c of ['black', 'white']) { eq(b[c].id, a[c].id, id + ' ' + c + ' id'); eq(b[c].username, a[c].username, id + ' ' + c + ' username'); }
     eq(OGS.gameWinner(b), OGS.gameWinner(a), id + ': same winner');
     ok(b.annulled === false, id + ': annulled false');
+    ok(a.annulledKnown === true && !b.annulledKnown && a.ranked === true && b.ranked === true, id + ': annulledKnown only on v1, ranked on both');
     if (!a.ended) {
       // the prediction's view of the clock is identical
       const now = Date.now(), t = { tcp: {}, disableVacation: false };

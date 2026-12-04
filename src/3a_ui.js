@@ -199,6 +199,8 @@
   }
   function startCacheFill(gen) {
     const M = S.M; if (!M || !isCur(gen)) return;
+    // 1.5.2: annulled markers for the upset stats, from the server's cached rating histories (no OGS request); also when every game is cached here
+    if (OGS.configure().statusEndpoint) OGS.pullAnnulledMarks(M).then(got => { if (got && isCur(gen)) scheduleHeavy(gen, false); });
     const inv = OGS.gameInventory(M);
     paintCache({ have: inv.have, total: inv.total, done: inv.have >= inv.total });
     if (inv.have >= inv.total) return;
@@ -210,7 +212,7 @@
       onFill: st => {
         if (!isCur(gen)) return;
         paintCache(st);
-        const sig = st.have + '/' + st.total + '/' + !!st.done; // the server pushes a progress event every few seconds even when nothing changed
+        const sig = st.have + '/' + st.total + '/' + !!st.done + '/' + (M.annVer || 0); // annVer: new annulled markers change the upset stats (1.5.2) // the server pushes a progress event every few seconds even when nothing changed
         if (sig === lastFillSig) return;
         lastFillSig = sig;
         scheduleHeavy(gen, !!st.done);

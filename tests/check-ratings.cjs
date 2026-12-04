@@ -38,7 +38,7 @@ if (fs.existsSync(sample)) {
   ok(rows.every((r, i) => i === 0 || rows[i - 1][0] <= r[0]), 'oldest first');
   ok(rows[0][4] === -1, 'initial rating row has outcome -1');
   ok(rows[rows.length - 1][1] === 2349.23 && rows[rows.length - 1][0] === 1755616121, 'newest row');
-  const c = compactHistory(203945, txt, 1); ok(c.n === 585 && c.v === 1, 'compact');
+  const c = compactHistory(203945, txt, 1); ok(c.n === 585 && c.v === 2 && c.g.length === 585 && c.g.every(Number.isInteger) && Array.isArray(c.a), 'compact v2 with game ids');
   console.log('compact JSON bytes for the 585-row sample:', JSON.stringify(c).length, '(TSV was', txt.length, ')');
 }
 const T1 = 'ended\tgame_id\tplayed_black\thandicap\trating\tdeviation\tvolatility\topponent_id\topponent_rating\topponent_deviation\toutcome\textra\tannulled\tresult\n' +
@@ -52,6 +52,9 @@ const T1 = 'ended\tgame_id\tplayed_black\thandicap\trating\tdeviation\tvolatilit
   ok(skipped === 1, 'one malformed line skipped'); ok(rows.length === 3, 'annulled dropped: ' + rows.length);
   ok(rows[0][4] === -1 && rows[1][4] === 0 && rows[2][4] === 1, 'sorted by time then game id');
   ok(rows[2][1] === 1500.12 && rows[2][2] === 80 && rows[2][3] === 1400, 'rounded');
+  // 1.5.2: game id per row (same order) and the annulled ids
+  const p = parseHistoryTsv(T1); assert.deepStrictEqual(p.ids, [0, 1, 3]); assert.deepStrictEqual(p.annulled, [2]); n += 2;
+  const c = compactHistory(5, T1, 7); ok(c.v === 2 && c.f === 7 && c.n === 3 && c.g.join() === '0,1,3' && c.a.join() === '2', 'compact v2: ' + JSON.stringify(c));
 }
 assert.deepStrictEqual(parseHistoryTsv('').rows, []); n++;
 assert.throws(() => parseHistoryTsv('<html>nope</html>'), /format/); n++;

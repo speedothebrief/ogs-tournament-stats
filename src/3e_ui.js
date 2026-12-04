@@ -67,14 +67,15 @@
       const shortestBoth = both.length ? both.slice().sort((a, b) => a.moves.length - b.moves.length || (a.ended - a.started) - (b.ended - b.started))[0] : null;
       const resigns = fin.map(g => ({ g, who: resignedBy(g) })).filter(x => x.who);
       const fewestResign = resigns.length ? resigns.slice().sort((a, b) => a.g.moves.length - b.g.moves.length || a.g.ended - b.g.ended)[0] : null;
-      const upsetOf = g => { const w = OGS.gameWinner(g); if (w !== 'black' && w !== 'white') return -99; const Wr = OGS.sideRank(M, g[w]).rank, Lr = OGS.sideRank(M, g[w === 'black' ? 'white' : 'black']).rank; return (Lr != null && Wr != null) ? Math.floor(Lr) - Math.floor(Wr) : -99; };
+      const upsetOf = g => { const w = OGS.gameWinner(g); if (w !== 'black' && w !== 'white' || !OGS.countsForUpsets(M, g)) return -99; /* annulled games: not an upset (1.5.2) */ const Wr = OGS.sideRank(M, g[w]).rank, Lr = OGS.sideRank(M, g[w === 'black' ? 'white' : 'black']).rank; return (Lr != null && Wr != null) ? Math.floor(Lr) - Math.floor(Wr) : -99; };
       const upset = top(upsetOf), ug = upsetOf(upset);
       const maxMove = g => g.moves.reduce((m, x) => Math.max(m, x[2]), 0);
       const slowMove = top(maxMove);
       const outcomes = {}; fin.forEach(g => { const k = /point/.test(g.outcome || '') ? 'Counted' : (g.outcome || 'Other'); outcomes[k] = (outcomes[k] || 0) + 1; });
       const card = (t, g, v, sub) => g ? `<div class="hl" data-game="${Number(g.id)}"><div class="t">${esc(t)}</div><div class="v">${esc(v)}</div><div class="small muted">${esc(g.black.username)} vs ${esc(g.white.username)} · R${esc(g.round)}${sub ? ' · ' + esc(sub) : ''}</div></div>` : '';
       const uw = OGS.gameWinner(upset);
-      s += `<div class="muted small" style="margin-bottom:8px">From the ${fmtInt(fin.length)} finished games loaded so far, out of ${fmtInt(totalGames)} in the tournament. More appear here as they are cached. Click a card to see the board.</div><div class="hl-grid">
+      const annT = OGS.annulledTally(M, fin);
+      s += `<div class="muted small" style="margin-bottom:8px">From the ${fmtInt(fin.length)} finished games loaded so far, out of ${fmtInt(totalGames)} in the tournament. More appear here as they are cached. Click a card to see the board.${annT.out ? ` The biggest upset leaves out ${fmtInt(annT.out)} game${annT.out === 1 ? '' : 's'} annulled on OGS.` : ''}</div><div class="hl-grid">
         ${card('Longest game', longest, fmtDur(longest.ended - longest.started), `${longest.moves.length} moves`)}
         ${card('Most moves', most, most.moves.length + ' moves', fmtDur(most.ended - most.started))}
         ${quick ? card('Quickest game (30+ moves)', quick, fmtDur(quick.ended - quick.started), quick.outcome) : ''}

@@ -46,7 +46,7 @@ const page = p => ({ count: N, next: null, results: IDS.slice((p - 1) * 100, p *
     ok(lim.calls.hist.get(1011) === 2, 'transient failure retried once'); ok(lim.calls.hist.get(1007) === 2, 'hard failure tried twice (pass 2) then reported');
     ok(lim.calls.hist.get(1009) === 1, '404 not retried'); ok(lim.calls.pages === 3, 'player pages fetched once each (' + lim.calls.pages + ')');
     const rec = await store.get('h:1009', { peek: true }); ok(rec && rec.d.n === 0 && rec.d.rows.length === 0, '404 stored as an empty history');
-    const rec2 = await store.get('h:1000', { peek: true }); ok(rec2.d.v === 1 && rec2.d.rows.length === 2 && rec2.d.rows[0][4] === -1 && rec2.d.rows[1][1] === 2500.5, 'compact record');
+    const rec2 = await store.get('h:1000', { peek: true }); ok(rec2.d.v === 2 && rec2.d.g.join() === '0,1000' && rec2.d.rows.length === 2 && rec2.d.rows[0][4] === -1 && rec2.d.rows[1][1] === 2500.5, 'compact record');
     // paging by cursor
     let since = 0, seen = new Set(), pages = 0;
     for (;;) { const j = await R.list(59567, since, 100); pages++; j.items.forEach(i => seen.add(i.id)); since = j.next; if (since >= j.seq) break; }
@@ -153,6 +153,16 @@ const page = p => ({ count: N, next: null, results: IDS.slice((p - 1) * 100, p *
     ok(j.items.length === 230 && j.next === 230 && j.seq === 230 && j.items[0].rows.length === 2, 'list body');
     r = await req('GET', '/api/tournaments/77/ratings?since=225&limit=100'); ok(JSON.parse(r.body).items.length === 5, 'cursor');
     r = await req('POST', '/api/tournaments/77/ratings'); ok(r.status === 405, 'list is GET only');
+    // 1.5.2: annulled markers from the cached histories (no OGS request): rated ids limited to this tournament's games, coverage per v2 history
+    await S.store.put('r:77', [{ round_number: 1, matches: [{ gameid: 5001 }, { gameid: 5002 }, { gameid: 5003 }] }]);
+    const fNow = Date.now();
+    await S.store.put('h:1000', { v: 2, id: 1000, speed: 'overall', f: fNow, n: 2, rows: [[1590000000, 1450, 350, 0, -1, 0], [1600000000, 1500, 80, 1400, 1, 0]], g: [0, 5001], a: [] });
+    await S.store.put('h:1001', { v: 2, id: 1001, speed: 'overall', f: fNow, n: 1, rows: [[1600000500, 1500, 80, 1400, 1, 0]], g: [9999], a: [5003] });
+    r = await req('GET', '/api/tournaments/77/ratings/annulled'); const am = JSON.parse(r.body);
+    ok(r.status === 200 && am.games === 3 && am.rated.join() === '5001' && am.annulled.join() === '5003', 'annulled marks: ' + r.body.slice(0, 200));
+    ok(am.players.total === N && am.players.withIds === 2 && am.players.old === N - 2 && am.players.none === 0, 'marks player counts');
+    ok(am.cov.length === 2 && am.cov[0][1] === Math.floor(fNow / 1000) - 3600 && am.cov[0][2] === 0, 'coverage = fetched time minus slack, from the start');
+    r = await req('POST', '/api/tournaments/77/ratings/annulled'); ok(r.status === 405, 'annulled is GET only');
     r = await req('GET', '/api/tournaments/abc/ratings/status'); ok(r.status === 404, 'bad id -> 404');
     r = await req('GET', '/api/v1/players/5/rating_history?speed=overall'); ok(r.status === 403, 'the generic proxy still refuses unknown paths');
     S.server.close();

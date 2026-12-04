@@ -121,12 +121,14 @@
     const shortestBoth = both.length ? both.slice().sort((a, b) => a.g.moves.length - b.g.moves.length || a.dur - b.dur)[0] : null;
     const resigns = mine.map(x => Object.assign({ who: resignedBy(x.g) }, x)).filter(x => x.who);
     const fewestResign = resigns.length ? resigns.slice().sort((a, b) => a.g.moves.length - b.g.moves.length || a.g.ended - b.g.ended)[0] : null;
-    const ups = mine.filter(x => x.res === 'w' && x.rankGap != null && x.rankGap >= 1).sort((a, b) => b.rankGap - a.rankGap);
+    const upsAll = mine.filter(x => x.res === 'w' && x.rankGap != null && x.rankGap >= 1);
+    const ups = upsAll.filter(x => OGS.countsForUpsets(M, x.g)).sort((a, b) => b.rankGap - a.rankGap); // 1.5.2: annulled games left out
+    const upT = OGS.annulledTally(M, upsAll.map(x => x.g));
     const outcomes = {};
     mine.forEach(x => { const k = /point/.test(x.g.outcome || '') ? 'Counted' : (x.g.outcome || 'Other'); outcomes[k] = (outcomes[k] || 0) + 1; });
     const meds = mine.map(x => x.myMed).filter(v => v != null);
     const card = (t, x, v, extra) => x ? `<div class="hl" data-game="${Number(x.g.id)}"><div class="t">${esc(t)}</div><div class="v">${esc(v)}</div><div class="small muted">${extra || `vs ${esc(x.opp.username)} (${esc(rankLabel(OGS.sideRank(M, x.opp).rank))}) · R${esc(x.g.round)} · ${x.res === 'w' ? 'won' : x.res === 'l' ? 'lost' : x.res === 't' ? 'tie' : 'annulled'}`}</div></div>` : '';
-    let s = `<div class="muted" style="margin-bottom:8px">Based on ${mine.length} finished game${mine.length === 1 ? '' : 's'}${list.length > CAP ? ` (the latest ${CAP} of ${list.length})` : ''}. Ranks are each player's rank when the game was played.</div><div class="hl-grid">
+    let s = `<div class="muted" style="margin-bottom:8px">Based on ${mine.length} finished game${mine.length === 1 ? '' : 's'}${list.length > CAP ? ` (the latest ${CAP} of ${list.length})` : ''}. Ranks are each player's current OGS rank.</div><div class="hl-grid">
       ${card('Longest game', longest, fmtDur(longest.dur))}${card('Quickest game', shortest, fmtDur(shortest.dur))}${card('Most moves', most, most.g.moves.length + ' moves')}
       ${shortestBoth ? card('Shortest game where both players played at least one stone', shortestBoth, `${shortestBoth.g.moves.length} moves · ${fmtDur(shortestBoth.dur)}`) : ''}
       ${fewestResign ? card('Fewest moves until a resignation', fewestResign, `${fewestResign.g.moves.length} moves`, `${esc(fewestResign.g[fewestResign.who].username)} resigned · ${esc(fmtDate(fewestResign.g.ended))} · vs ${esc(fewestResign.opp.username)} (${esc(rankLabel(OGS.sideRank(M, fewestResign.opp).rank))}) · R${esc(fewestResign.g.round)}`) : ''}
@@ -134,6 +136,7 @@
       <div class="hl"><div class="t">Typical time per own move</div><div class="v">${esc(meds.length ? fmtDur(OGS.median(meds)) : '—')}</div><div class="small muted">median across these games</div></div>
       <div class="hl"><div class="t">How games ended</div><div class="v" style="font-size:.95rem">${Object.entries(outcomes).map(([k, v]) => `${esc(k)}: ${v}`).join(' · ')}</div></div></div>`;
     if (ups.length > 1) s += `<div class="small" style="margin-top:8px">Wins against stronger players: ${ups.map(x => `<a href="#" data-game="${Number(x.g.id)}">${esc(x.opp.username)} (+${x.rankGap})</a>`).join(', ')}</div>`;
+    if (upT.out || upT.unknown) s += `<div class="small muted" style="margin-top:4px">${upT.out ? `${upT.out} win${upT.out === 1 ? '' : 's'} against a stronger player not counted as an upset: annulled on OGS.` : ''}${upT.out && upT.unknown ? ' ' : ''}${upT.unknown ? `${upT.unknown} not yet checked for annulment (counted).` : ''}</div>`;
     el.innerHTML = s;
     renderVisuals();
     renderTrophies();

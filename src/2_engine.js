@@ -660,7 +660,7 @@ const OGS = (function () {
       return { id: p.id || (c === 'black' ? g.black : g.white), username: p.username || h.username || '?', country: p.country || h.country, rank: rr.rank, provisional: rr.provisional }; };
     const ended = g.ended ? Date.parse(g.ended) : null;
     return { id: g.id, round: g.tournament_round, started: g.started ? Date.parse(g.started) : (gd.start_time ? gd.start_time * 1000 : null), ended,
-      outcome: g.outcome || '', annulled: !!g.annulled, blackLost: g.black_lost, whiteLost: g.white_lost,
+      outcome: g.outcome || '', annulled: !!g.annulled, annulledKnown: 'annulled' in g, ranked: g.ranked !== false, blackLost: g.black_lost, whiteLost: g.white_lost,
       black: side('black'), white: side('white'), width: g.width || gd.width, height: g.height || gd.height, handicap: g.handicap || 0, komi: num(g.komi),
       moves: slimMoves(gd.moves), initial: gd.initial_state || null, initialPlayer: gd.initial_player || 'black', phase: gd.phase || (ended ? 'finished' : 'play'),
       clock: ended ? null : slimClock(gd.clock), pause_control: ended ? null : (gd.pause_control || null), paused_since: gd.paused_since || null,
@@ -678,7 +678,7 @@ const OGS = (function () {
     const winner = num(j.winner);
     const fin = ended != null;
     return { id: j.game_id, round: j.tournament_round, started: j.start_time ? j.start_time * 1000 : null, ended,
-      outcome: j.outcome || '', annulled: false,
+      outcome: j.outcome || '', annulled: false, ranked: j.ranked !== false, // no annulled flag here: see annulledMark
       blackLost: fin && winner != null && winner === wId, whiteLost: fin && winner != null && winner === bId,
       black: side('black', bId), white: side('white', wId), width: j.width, height: j.height, handicap: j.handicap || 0, komi: num(j.komi),
       moves: slimMoves(j.moves), initial: j.initial_state || null, initialPlayer: j.initial_player || 'black', phase: j.phase || (fin ? 'finished' : 'play'),
@@ -694,12 +694,56 @@ const OGS = (function () {
     if (p && p.ranking != null) return { rank: p.ranking, provisional: !!(p.provisional || (p.dev != null && p.dev >= 160)), current: true };
     return { rank: s.rank != null ? s.rank : null, provisional: s.provisional !== false, current: false };
   }
+  /* ---------- annulled marker (1.5.2) ----------
+     Only the upset stats (wins over higher-ranked players, biggest upset, the giant-slayer trophies) leave out annulled games; every
+     other view keeps them (see gameWinner). Where the marker comes from, first match wins:
+       1. the game record itself, when it is an api/v1 record: those carry OGS's own `annulled` flag (termination-api records do not);
+       2. an unranked game cannot be annulled;
+       3. the rating-history crawl (server endpoint .../ratings/annulled, from the cached v5 rating histories): a game listed as rated in
+          either player's history is not annulled; a finished ranked game missing from a history that covers its end time (fetched
+          after it ended) counts as annulled. OGS leaves annulled games out of the rating history (the `annulled` column is always 0),
+          but it also leaves out some games it did not annul: in the 2020-21 tournament 59567, 117 of 140 non-annulled correspondence
+          timeouts are missing from both players' histories (OGS no longer rates them), so on termination-api records those count as
+          annulled here too. On the 2026 tournament 135150 the two agree on all 130 sampled games;
+     otherwise there is no marker (null) and the game counts as not annulled, the 1.5.1 behaviour. */
+  function setAnnulledMarks(M, d) {
+    if (!M || !d) return;
+    M.annMarks = { rated: new Set(d.rated || []), annulled: new Set(d.annulled || []), cov: new Map((d.cov || []).map(c => [c[0], [c[1], c[2] || 0]])),
+      players: d.players || null, games: d.games || 0, at: d.at || Date.now() };
+    M.annVer = (M.annVer || 0) + 1;
+  }
+  async function pullAnnulledMarks(M) {
+    const u = M && ratingUrls(M.tid); if (!u) return false;
+    try { const r = await fetch(u.list + '/annulled'); if (!r.ok) return false; setAnnulledMarks(M, await r.json()); return true; } catch (e) { return false; }
+  }
+  function annulledMark(M, g) {
+    if (!g || g.ended == null) return { annulled: null, src: null };
+    if (g.annulled === true) return { annulled: true, src: 'game' };
+    if (g.annulledKnown) return { annulled: false, src: 'game' };
+    if (g.ranked === false || (M && M.t && M.t.ranked === false)) return { annulled: false, src: 'unranked' };
+    const A = M && M.annMarks;
+    if (A) {
+      if (A.annulled.has(g.id)) return { annulled: true, src: 'history' };
+      if (A.rated.has(g.id)) return { annulled: false, src: 'history' };
+      const e = g.ended / 1000;
+      for (const sd of [g.black, g.white]) { const c = sd && A.cov.get(sd.id); if (c && e <= c[0] && e >= c[1]) return { annulled: true, src: 'history' }; }
+    }
+    return { annulled: null, src: null };
+  }
+  /* Does a finished game count for the upset stats? Everything except a game known to be annulled. */
+  function countsForUpsets(M, g) { return annulledMark(M, g).annulled !== true; }
+  /* For the notes under the upset stats: how many of these games were left out as annulled, and how many have no marker. */
+  function annulledTally(M, games) {
+    let out = 0, unknown = 0, history = 0, game = 0;
+    for (const g of games) { const m = annulledMark(M, g); if (m.annulled === true) out++; else if (m.annulled == null) unknown++; if (m.src === 'history') history++; else if (m.src === 'game') game++; }
+    return { out, unknown, history, game, total: games.length };
+  }
   function slimLiveFromFull(ag) {
     const j = ag.json || {};
     const pl = j.players || {};
     const side = c => ({ id: c === 'black' ? j.black_player_id : j.white_player_id, username: (pl[c] || {}).username || '?', rank: num((pl[c] || {}).rank), provisional: false });
     return { id: ag.id, round: j.tournament_round, tournament: j.tournament_id, started: j.start_time ? j.start_time * 1000 : null, ended: null, outcome: '',
-      annulled: false, black: side('black'), white: side('white'), width: j.width, height: j.height, handicap: j.handicap || 0, komi: num(j.komi),
+      annulled: false, ranked: j.ranked !== false, black: side('black'), white: side('white'), width: j.width, height: j.height, handicap: j.handicap || 0, komi: num(j.komi),
       moves: slimMoves(j.moves), initial: j.initial_state || null, initialPlayer: j.initial_player || 'black', phase: j.phase || 'play',
       clock: slimClock(j.clock), pause_control: j.pause_control || null, paused_since: j.paused_since || null, tc: j.time_control || null,
       weekends: !!(j.pause_on_weekends || (j.time_control && j.time_control.pause_on_weekends)), disableVac: !!(j.disable_vacation || ag.disable_vacation), src: 'full' };
@@ -1926,6 +1970,7 @@ const OGS = (function () {
       const j = await r.json();
       const H = packHistory(j.id, j.rows, j.f);
       M.histOne.set(pid, H);
+      if (!j.cached) await pullAnnulledMarks(M); // a newly fetched history can mark this player's games (1.5.2)
       return H;
     })().finally(() => M.histOneP.delete(pid));
     M.histOneP.set(pid, p);
@@ -1947,6 +1992,7 @@ const OGS = (function () {
       if (opt.onBatch) opt.onBatch(M.hist.size, j.total);
       if (j.next >= j.seq) break;
     }
+    if (added) await pullAnnulledMarks(M); // new histories can mark more games
     return added;
   }
 
@@ -1980,6 +2026,6 @@ const OGS = (function () {
     stats, listeners, dropQueued, gameWinner, boardPosition, activeBetween, wallForActive, gameClockState, roundDashboard, playersGoneDashboard, packHistory, histIdxAt, rankDistribution, rankColumns, rankSummary, rankGames, rankTable, RK_DEFAULTS, ratingUrls, ratingStatus, pullRatings, pullPlayerRating, predict, predictAnalog, buildPool, vacPolicy, ASSUME, BACKTEST, DAY, YEAR, HOUR, Cancelled,
     refreshState, refreshNow, markRefreshed, forgetOpenData,
     configure, configureFromPage, detectServer, pageDirUrl, resourceUrl, cacheReady, cacheGet, cacheSet, cacheGetMany, cacheStats, cacheClear, pickEvictions,
-    startFill, startServerSync, refreshPrediction, refreshPredictionAsync, predictionGate, predWorkerSource, predItem, predWorkerStats: () => ({ ...PRED.stats, lastCost: PRED.lastCost, worker: PRED.stats.worker, failed: PRED.failed }), attachGame, gameInventory, slimGame, slimTermGame, isTermGame, sideRank, slimPlayersPage, slimPlayersAll, getPlayers, localParts };
+    startFill, startServerSync, refreshPrediction, refreshPredictionAsync, predictionGate, predWorkerSource, predItem, predWorkerStats: () => ({ ...PRED.stats, lastCost: PRED.lastCost, worker: PRED.stats.worker, failed: PRED.failed }), attachGame, gameInventory, slimGame, slimTermGame, isTermGame, sideRank, setAnnulledMarks, pullAnnulledMarks, annulledMark, countsForUpsets, annulledTally, slimPlayersPage, slimPlayersAll, getPlayers, localParts };
 })();
 if (typeof module !== 'undefined') module.exports = OGS;

@@ -36,7 +36,7 @@ fs.writeFileSync(stub, `global.fetch = async (u) => { u = String(u); const p = u
 const port = 18990 + Math.floor(Math.random() * 40), dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rankplayer-')), histLog = path.join(dataDir, 'hist.log');
 fs.writeFileSync(histLog, '');
 const reqs = () => fs.readFileSync(histLog, 'utf8').split('\n').filter(Boolean).map(Number);
-const server = spawn('node', ['-r', stub, path.join(root, 'server', 'server.js')], { env: { ...process.env, DATA_DIR: dataDir, PORT: String(port), STATIC_DIR: root, HISTLOG: histLog }, stdio: 'ignore' });
+const server = spawn('node', ['-r', stub, path.join(root, 'server', 'server.js')], { env: { ...process.env, DATA_DIR: dataDir, PORT: String(port), STATIC_DIR: root, HISTLOG: histLog, OGS_GAME_API: 'v1' /* the stub serves api/v1 game records */ }, stdio: 'ignore' });
 const cport = 9900 + Math.floor(Math.random() * 90), cdir = '/tmp/cdp-rankplayer-' + cport; fs.rmSync(cdir, { recursive: true, force: true });
 const chrome = spawn('google-chrome', ['--headless=new', '--no-sandbox', '--disable-gpu', `--remote-debugging-port=${cport}`, '--window-size=1280,1000', '--user-data-dir=' + cdir, 'about:blank'], { stdio: 'ignore' });
 let ws, id = 0; const pend = new Map(), jsErrors = [];
@@ -93,6 +93,11 @@ try {
   await ev(`document.querySelector('#standTable tr[data-player="3"]').click(); 1`);
   await sleep(600);
   ok(await ev(`!document.getElementById('rkPBody').classList.contains('hidden')`) && JSON.stringify(reqs()) === '[3,5]', 'going back to player 3: shown at once from the page cache, no new request');
+  // ---- 3b. (1.5.2) annulled markers: the stub histories list no tournament game (ids 9000+), so every finished game of a fetched player is
+  //      "absent from a history that covers it" = annulled, and drops out of the upset stats only
+  const am = await (await fetch(`http://127.0.0.1:${port}/api/tournaments/7/ratings/annulled`)).json();
+  ok(am.players.withIds === 2 && am.rated.length === 0 && am.cov.length === 2 && am.games === 52 && JSON.stringify(reqs()) === '[3,5]', 'annulled endpoint: 2 histories with game ids, no OGS request: ' + JSON.stringify(am.players));
+  ok(await waitFor(`/leaves out 2 games annulled on OGS/.test(document.getElementById('sec-visuals').innerText)`, 15000), 'highlights: the games of players 3 and 5 are left out of the biggest upset: ' + (await ev(`(document.getElementById('sec-visuals').innerText.match(/From the[^\\n]*/) || [''])[0]`)));
   // ---- 4. the server refuses players outside the tournament
   const out = await fetch(`http://127.0.0.1:${port}/api/tournaments/7/ratings/player/99999`);
   ok(out.status === 404 && JSON.stringify(reqs()) === '[3,5]', 'endpoint: a player that is not in the tournament is a 404 and costs no OGS request (' + out.status + ')');
@@ -116,6 +121,10 @@ try {
   ok(rc2.heat && rc2.hist && rc2.chips >= 3, 'field-wide history (heat map, histogram, key dates) is in the Rank history card: ' + JSON.stringify({ chips: rc2.chips }));
   ok(/Median change/.test(rc2.summary) && !rc2.tbl && !rc2.search, 'card shows the field summary but still no player table/search: ' + rc2.summary.slice(0, 120));
   ok(await ev(`!document.getElementById('rkPBody').classList.contains('hidden')`), 'player plot still shown after the crawl filled the field set');
+  ok(await waitFor(`/leaves out 30 games annulled on OGS/.test(document.getElementById('sec-visuals').innerText)`, 15000), 'after the full crawl all 30 finished games are marked annulled: ' + (await ev(`(document.getElementById('sec-visuals').innerText.match(/From the[^\\n]*/) || [''])[0]`)));
+  const tro = await ev(`document.getElementById('sec-trophies').innerText`);
+  ok(!/Biggest upset\n/i.test(await ev(`document.getElementById('sec-visuals').innerText`)) && /annulled on OGS do not count/.test(tro) && !/stronger, beat/.test(tro), 'no biggest-upset card or upset trophy rows once every finished game is annulled');
+  ok(/Most moves|Longest game/i.test(await ev(`document.getElementById('sec-visuals').innerText`)), 'other highlights still use the annulled games');
   await ev(`document.getElementById('sec-rank').scrollIntoView(); 1`); await sleep(300);
   await shot('#sec-rank', 'rank-card-slim.png');
   await ev(`document.querySelector('#standTable tr[data-player="9"]').click(); 1`);

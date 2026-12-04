@@ -99,7 +99,7 @@
         const Wn = g[w], Ls = g[w === 'black' ? 'white' : 'black'];
         const Lr = OGS.sideRank(M, Ls).rank, Wr = OGS.sideRank(M, Wn).rank;
         const gap = (Lr != null && Wr != null) ? Math.floor(Lr) - Math.floor(Wr) : null;
-        if (gap != null && gap >= 1) {
+        if (gap != null && gap >= 1 && OGS.countsForUpsets(M, g)) { // annulled games do not count as upsets (1.5.2)
           bumpMax(upset, Wn.id, gap, { gid: g.id, beaten: Ls.username });
           bumpAdd(slayer, Wn.id, 1, { gid: g.id });
         }
@@ -158,11 +158,11 @@
     const items = [
       { icon: '🐢', title: 'Slowest Player', desc: 'Longest average time per move (at least ' + MIN_AVG_MOVES + ' moves).', rows: slow.slice().sort((a, b) => b.value - a.value).slice(0, 3), fmt: v => fmtDur(v) + ' per move', needGames: true },
       { icon: '⚡', title: 'Fastest Player', desc: 'Shortest average time per move (at least ' + MIN_AVG_MOVES + ' moves).', rows: slow.slice().sort((a, b) => a.value - b.value).slice(0, 3), fmt: v => fmtDur(v) + ' per move', needGames: true },
-      { icon: '💥', title: 'Biggest Upset', desc: 'Largest rank gap in a win against a stronger player.', rows: topBy(upset, 3, -1), fmt: (v, r) => v + ' rank' + (v === 1 ? '' : 's') + ' stronger' + (r.beaten ? ', beat ' + r.beaten : ''), needGames: true },
+      { icon: '💥', title: 'Biggest Upset', desc: 'Largest rank gap in a win against a stronger player (games annulled on OGS do not count).', rows: topBy(upset, 3, -1), fmt: (v, r) => v + ' rank' + (v === 1 ? '' : 's') + ' stronger' + (r.beaten ? ', beat ' + r.beaten : ''), needGames: true },
       { icon: '📸', title: 'Photo Finish', desc: 'Narrowest win by points.', rows: photoTop, fmt: v => v + ' point' + (v === 1 ? '' : 's'), needGames: true },
       { icon: '🏔️', title: 'Landslide', desc: 'Biggest win by points.', rows: topBy(slide, 3, -1), fmt: v => v + ' point' + (v === 1 ? '' : 's'), needGames: true },
       { icon: '🏃', title: 'Marathon', desc: 'Most moves in a single game.', rows: topBy(marathon, 3, -1), fmt: v => fmtInt(v) + ' moves', needGames: true },
-      { icon: '⚔️', title: 'Giant Slayer', desc: 'Most wins against stronger players.', rows: topBy(slayer, 3, -1), fmt: v => v + ' win' + (v === 1 ? '' : 's'), needGames: true },
+      { icon: '⚔️', title: 'Giant Slayer', desc: 'Most wins against stronger players (games annulled on OGS do not count).', rows: topBy(slayer, 3, -1), fmt: v => v + ' win' + (v === 1 ? '' : 's'), needGames: true },
       { icon: '🦉', title: 'Night Owl', desc: 'Most moves played between midnight and 5 AM, using a typical time zone for the player’s country. This may not match their real local time, especially in countries with several zones.', rows: topBy(owl, 3, -1), fmt: v => fmtInt(v) + ' moves', needGames: true },
       { icon: '🎉', title: 'Weekend Warrior', desc: 'Most moves played on Saturday or Sunday, using a typical time zone for the player’s country when we have one, otherwise UTC.', rows: topBy(week, 3, -1), fmt: v => fmtInt(v) + ' moves', needGames: true },
       { icon: '🏁', title: 'Last One Standing', desc: 'The player whose open game is most likely to be the last one to finish this round.', rows: topBy(last, 3, -1), fmt: v => (v * 100).toFixed(v < 0.1 ? 1 : 0) + '% chance their game is last', needPred: true },
