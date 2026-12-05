@@ -151,12 +151,12 @@ async function serveHtml(res) {
   }
 }
 
-async function handleApiV1(req, res, url) {
+async function handleApiV1(req, res, url, routed) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     send(res, 405, { error: 'Only GET is allowed' });
     return;
   }
-  const rawPath = url.pathname.replace(/^\/api\/v1\/?/, '') + (url.search || '');
+  const rawPath = (routed || url.pathname).replace(/^\/api\/v1\/?/, '') + (url.search || ''); // routed: without the BASE_PATH / X-Forwarded-Prefix mount (1.6.0 fix)
   const norm = normalizeApiPath(rawPath);
   if (!norm) {
     send(res, 403, { error: 'This path is not allowed.' });
@@ -284,7 +284,7 @@ const server = http.createServer(async (req, res) => {
       if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { error: 'Only GET is allowed' });
       return handleHealth(res);
     }
-    if (p.startsWith('/api/v1/')) return handleApiV1(req, res, url);
+    if (p.startsWith('/api/v1/')) return handleApiV1(req, res, url, p);
 
     const mStatus = p.match(/^\/api\/tournaments\/(\d+)\/status$/);
     if (mStatus) {

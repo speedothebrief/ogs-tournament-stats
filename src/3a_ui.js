@@ -322,7 +322,9 @@
     OGS.dropQueued(() => true);
     Object.assign(S, { M: null, sel: null, roundSel: null, standFilter: '', holdAll: false, roundFilter: '', records: null, standLimit: 300, dashRound: null, dashMemo: null, rk: null });
     S.playerTok++;
+    S.loadingTid = id;
     setHash(id);
+    renderSide();
     startLoading(gen);
     paintCache(null);
     try { await OGS.detectServer(); } catch (e) {}
@@ -349,7 +351,7 @@
         onUpdate: (stage, M) => {
           if (!isCur(gen)) return;
           S.M = M;
-          if (stage === 'tournament') renderOverview();
+          if (stage === 'tournament') { renderOverview(); sideVisit(M); }
           if (stage === 'rounds') { S.records = buildRecords(M); renderOverview(); }
           if (stage === 'roundinfo') renderRounds();
           if (stage === 'players') { renderStandings(); renderRounds(); renderDash(); renderVisuals(); renderTrophies(); renderOverview(); if (S.sel) renderPlayer(S.sel); }
@@ -439,7 +441,7 @@
     ];
     const desc = t.description ? `<details style="margin-top:12px"><summary>Tournament description</summary><div class="muted small" style="white-space:pre-wrap;margin-top:6px">${esc(t.description)}</div></details>` : '';
     $('sec-overview').innerHTML = `
-      <h2 style="margin-bottom:4px">${esc(t.name)} ${status}</h2>
+      <h2 style="margin-bottom:4px">${esc(t.name)} ${status} ${favButton(t.id)}</h2>
       <div class="muted small" style="margin-bottom:14px">Tournament <a href="https://online-go.com/tournament/${Number(t.id)}" target="_blank" rel="noopener">#${Number(t.id)} on OGS ↗</a>
         ${t.director ? ` · Director ${esc(t.director.username)}` : ''}${t.group ? ` · Group ${esc(t.group.name)}` : ''}</div>
       <div class="stats-grid">${tiles.map(([l, v, s]) => `<div class="stat"><div class="stat-label">${esc(l)}</div><div class="stat-value" style="font-size:1.05rem">${v}</div>${s ? `<div class="stat-sub">${s}</div>` : ''}</div>`).join('')}</div>${desc}`;

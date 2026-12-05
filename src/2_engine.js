@@ -1996,6 +1996,51 @@ const OGS = (function () {
     return added;
   }
 
+  /* ---------- favorites & recently viewed tournaments (1.6.0) ----------
+     Kept in this browser only (localStorage), never on the server. One key holds both lists:
+       { v: 1, fav: [{ id, name, at }], recent: [{ id, name, at }], collapsed }
+     Recents: most recent first, one entry per tournament, at most RECENT_MAX. Favorites: newest star first, kept until unstarred (at most
+     FAV_MAX). A name is refreshed whenever the tournament is loaded again. When localStorage is missing or refuses writes (private mode,
+     quota, file:// in some browsers) the lists live in memory for this page. Anything malformed in storage is dropped, not trusted. */
+  const TOURLIST_KEY = 'ogs-stats:tournaments:v1', RECENT_MAX = 15, FAV_MAX = 100, NAME_MAX = 200;
+  function tourEntry(x) {
+    const id = intId(x && x.id); if (!id) return null;
+    let name = x.name == null ? '' : String(x.name).replace(/\s+/g, ' ').trim();
+    if (name.length > NAME_MAX) name = name.slice(0, NAME_MAX - 1) + '…';
+    const at = Number(x.at); return { id, name, at: Number.isFinite(at) && at > 0 ? at : 0 };
+  }
+  function tourListClean(d) {
+    const list = (a, max) => { const out = [], seen = new Set(); for (const x of Array.isArray(a) ? a : []) { const e = tourEntry(x); if (e && !seen.has(e.id)) { seen.add(e.id); out.push(e); if (out.length >= max) break; } } return out; };
+    d = d && typeof d === 'object' ? d : {};
+    return { v: 1, fav: list(d.fav, FAV_MAX), recent: list(d.recent, RECENT_MAX), collapsed: !!d.collapsed };
+  }
+  function createTourList(storage, opt = {}) {
+    const now = opt.now || (() => Date.now());
+    let st = storage; try { if (st) { const k = TOURLIST_KEY + ':probe'; st.setItem(k, '1'); st.removeItem(k); } } catch (e) { st = null; }
+    let mem = null;
+    const read = () => { if (!st) return mem || (mem = tourListClean(null)); try { return tourListClean(JSON.parse(st.getItem(TOURLIST_KEY) || 'null')); } catch (e) { return tourListClean(null); } };
+    const write = d => { d = tourListClean(d); if (st) { try { st.setItem(TOURLIST_KEY, JSON.stringify(d)); return d; } catch (e) { st = null; } } mem = d; return d; };
+    const rename = (a, e) => { for (const x of a) if (x.id === e.id && e.name) x.name = e.name; };
+    return {
+      key: TOURLIST_KEY, persistent: () => !!st,
+      get: read,
+      isFav: id => read().fav.some(x => x.id === intId(id)),
+      visit(t) { const e = tourEntry(Object.assign({}, t, { at: now() })); if (!e) return read(); const d = read();
+        const old = d.recent.find(x => x.id === e.id); if (!e.name && old) e.name = old.name;
+        d.recent = [e].concat(d.recent.filter(x => x.id !== e.id)).slice(0, RECENT_MAX); rename(d.fav, e); return write(d); },
+      setFav(t, on) { const e = tourEntry(Object.assign({}, t, { at: now() })); if (!e) return read(); const d = read();
+        const had = d.fav.find(x => x.id === e.id);
+        if (on && !had) { if (!e.name) { const r = d.recent.find(x => x.id === e.id); if (r) e.name = r.name; } d.fav = [e].concat(d.fav).slice(0, FAV_MAX); }
+        else if (on && had) rename(d.fav, e);
+        else if (!on) d.fav = d.fav.filter(x => x.id !== e.id);
+        return write(d); },
+      toggleFav(t) { const id = intId(t && t.id); return this.setFav(t, !read().fav.some(x => x.id === id)); },
+      removeRecent(id) { id = intId(id); const d = read(); d.recent = d.recent.filter(x => x.id !== id); return write(d); },
+      setCollapsed(c) { const d = read(); d.collapsed = !!c; return write(d); },
+      clear() { return write(null); }
+    };
+  }
+
   /* ---------- go board replay for thumbnails ---------- */
   function boardPosition(g, upto) {
     const W = g.width || 19, H = g.height || 19;
@@ -2026,6 +2071,6 @@ const OGS = (function () {
     stats, listeners, dropQueued, gameWinner, boardPosition, activeBetween, wallForActive, gameClockState, roundDashboard, playersGoneDashboard, packHistory, histIdxAt, rankDistribution, rankColumns, rankSummary, rankGames, rankTable, RK_DEFAULTS, ratingUrls, ratingStatus, pullRatings, pullPlayerRating, predict, predictAnalog, buildPool, vacPolicy, ASSUME, BACKTEST, DAY, YEAR, HOUR, Cancelled,
     refreshState, refreshNow, markRefreshed, forgetOpenData,
     configure, configureFromPage, detectServer, pageDirUrl, resourceUrl, cacheReady, cacheGet, cacheSet, cacheGetMany, cacheStats, cacheClear, pickEvictions,
-    startFill, startServerSync, refreshPrediction, refreshPredictionAsync, predictionGate, predWorkerSource, predItem, predWorkerStats: () => ({ ...PRED.stats, lastCost: PRED.lastCost, worker: PRED.stats.worker, failed: PRED.failed }), attachGame, gameInventory, slimGame, slimTermGame, isTermGame, sideRank, setAnnulledMarks, pullAnnulledMarks, annulledMark, countsForUpsets, annulledTally, slimPlayersPage, slimPlayersAll, getPlayers, localParts };
+    startFill, startServerSync, refreshPrediction, refreshPredictionAsync, predictionGate, predWorkerSource, predItem, predWorkerStats: () => ({ ...PRED.stats, lastCost: PRED.lastCost, worker: PRED.stats.worker, failed: PRED.failed }), attachGame, gameInventory, slimGame, slimTermGame, isTermGame, sideRank, createTourList, tourListClean, TOURLIST_KEY, RECENT_MAX, setAnnulledMarks, pullAnnulledMarks, annulledMark, countsForUpsets, annulledTally, slimPlayersPage, slimPlayersAll, getPlayers, localParts };
 })();
 if (typeof module !== 'undefined') module.exports = OGS;
